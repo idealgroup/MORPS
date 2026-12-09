@@ -1,0 +1,40 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>morps-bench in wasm</title>
+<style>
+  body { font: 13px ui-monospace, monospace; margin: 16px; background: #fff; color: #111; }
+  @media (prefers-color-scheme: dark) { body { background: #111; color: #eee; } }
+  pre { white-space: pre-wrap; }
+</style>
+<pre id="out"></pre>
+<script type="module">
+// ?args=<the command's arguments>, as `s2 --threads 1,2,4 --stage prove`
+// (`--help` for them). The report is also window.report.
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += s + "\n"; };
+const args = new URLSearchParams(location.search).get("args") || "";
+const all = navigator.hardwareConcurrency;
+log(`crossOriginIsolated=${self.crossOriginIsolated} hardwareConcurrency=${all}`);
+const run = (cell) => new Promise((ok, err) => {
+  const w = new Worker("worker.js", { type: "module" });
+  w.onmessage = (e) => { w.terminate(); e.data.error ? err(e.data.error) : ok(e.data); };
+  w.onerror = (e) => { w.terminate(); err(e.message); };
+  w.postMessage({ cell });
+});
+try {
+  const m = await import("./pkg/morps_bench_wasm.js");
+  await m.default();
+  let outputs = "";
+  for (const cell of m.cells(args, all).split("\n").filter((c) => c)) {
+    const [name, threads, stage] = cell.split("\t");
+    const r = await run(cell);
+    log(`${name}: ${stage} at ${threads} thread${threads === "1" ? "" : "s"}, linear memory ${(r.memory / 2 ** 20).toFixed(1)} MiB`);
+    outputs += r.out + "END\n";
+  }
+  window.report = m.report(args, all, outputs);
+  log("\n" + window.report);
+} catch (e) {
+  log(e.message || String(e));
+}
+log("done");
+</script>

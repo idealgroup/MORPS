@@ -1,0 +1,49 @@
+[package]
+name = "morps-cart"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+description = "Reader and writer for the CART matrix artifact format (docs/cart-format.md)."
+
+[dependencies]
+# The field, the NTT and the hash, and no protocol: this crate depends on no
+# prover, no PCS and no transcript, which is what lets a consumer take the
+# format without taking the stack. The `Ntt` builtin's matrix is `morps-ntt`'s, the
+# one NTT of the workspace: the node keeps its
+# descriptor and its bounds here and calls `morps_ntt::basis` for the entry
+# formula, the rows and the closed forms, and `morps_ntt::transform` for the
+# forward apply. `morps-ntt` depends on the field and rayon alone, so this
+# adds no protocol either.
+morps-field = { path = "../morps-field" }
+morps-ntt = { path = "../morps-ntt" }
+# SHA3-256 for the digests of §8.
+morps-hash = { path = "../morps-hash" }
+# Applying a matrix is embarrassingly parallel over its row groups, and the
+# matrices this format names are large enough that it matters (`src/matrix.rs`).
+# A data-parallel runtime is not a protocol, so this does not cost a consumer
+# anything the paragraph above is protecting.
+rayon = "1.10"
+
+[features]
+# The instance walk as an entry point (`Matrix::apply_reference`), for the
+# slice path's differentials in this crate's tests and other crates'.
+testing = []
+
+[dev-dependencies]
+morps-cart = { path = ".", features = ["testing"] }
+# The tests' deterministic generators (`morps_field::testing`).
+morps-field = { path = "../morps-field", features = ["testing"] }
+# The tests' byte pins are `expect!` literals, which a run under
+# `UPDATE_EXPECT=1` re-pins in place (CONTRIBUTING.md, "Pins").
+expect-test = "1.5"
+
+# The integration tests are one binary, `tests/all.rs`, which declares each
+# file under `tests/` as a module: every test target links the crate and
+# all its dependencies, so one binary per file paid that link once a file.
+# A new test file is a new `mod` line in `tests/all.rs`, not a target here.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

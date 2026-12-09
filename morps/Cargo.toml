@@ -1,0 +1,52 @@
+[package]
+name = "morps"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+description = "MORPS as a library: declare a family, keygen it, prove by role, decide, over bytes"
+
+[dependencies]
+morps-hash = { path = "../morps-hash" }
+morps-snark = { path = "../morps-snark" }
+# The verdict (`Verifier`): the decider over the family's artifacts and
+# CART files, its store (`morps_cart::store`), and the security target it
+# admits a role at.
+morps-decider = { path = "../morps-decider" }
+morps-cart = { path = "../morps-cart" }
+morps-artifact = { path = "../morps-artifact" }
+# The verdict's refusal by sub-protocol (`VerifyError::Reject`), and a
+# forged child's validity flag under `testing`.
+morps-core = { path = "../morps-core" }
+
+[features]
+# `morps::testing`: the rows evaluator, the selector writer and forged
+# children and steps, an application's tests' (`docs/public-api.md` §2.9).
+testing = ["morps-snark/testing"]
+
+[dev-dependencies]
+# The library test's bad directories and children (a proof under another
+# key, `ProverSetup::under`) and the internal setup its proofs are held to.
+morps-snark = { path = "../morps-snark", features = ["testing"] }
+# The application test's pinned rows digest.
+expect-test = "1.5"
+# The parameters test's tamper sweeps over proof files
+# (`morps_core::testing::tamper`, `morps_pcs::testing::tamper`).
+morps-core = { path = "../morps-core", features = ["testing"] }
+morps-pcs = { path = "../morps-pcs", features = ["testing"] }
+
+[[test]]
+name = "library"
+path = "tests/library.rs"
+
+[[test]]
+name = "app"
+path = "tests/app.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "params"
+path = "tests/params.rs"
+required-features = ["testing"]
+
+[lints]
+workspace = true

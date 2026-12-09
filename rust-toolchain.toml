@@ -1,0 +1,6 @@
+# Pinned so the gate's clippy and rustfmt steps are reproducible: lints
+# and formatting move with the compiler. A bump fixes what the new
+# version reports, in the same commit.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]

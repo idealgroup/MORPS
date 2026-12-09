@@ -1,0 +1,23 @@
+# The threaded wasm build (README.md): shared, imported memory so Web
+# Workers can share it (wasm-bindgen-rayon), the TLS exports
+# wasm-bindgen's thread start needs, simd128 for the Keccak pair, and the
+# standard library rebuilt with the same features.
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128",
+    "-C", "link-arg=--shared-memory",
+    "-C", "link-arg=--import-memory",
+    # 1 GiB: the prover peaks in tens of MiB, and iOS refuses to reserve
+    # a 4 GiB shared memory.
+    "-C", "link-arg=--max-memory=1073741824",
+    "-C", "link-arg=--export=__wasm_init_tls",
+    "-C", "link-arg=--export=__tls_size",
+    "-C", "link-arg=--export=__tls_align",
+    "-C", "link-arg=--export=__tls_base",
+]
+
+[unstable]
+build-std = ["panic_abort", "std"]

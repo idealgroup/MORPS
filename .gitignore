@@ -1,0 +1,23 @@
+/target
+
+# Editor swap / backup files
+*.swp
+*.swo
+*.sw[a-p]
+*~
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.synctex.gz
+*.toc
+
+# macOS Finder metadata
+.DS_Store
+
+# Generated CART matrices (cargo run --example emit_matrices)
+/artifacts
+
+# Generated differential fixtures (cargo run --example emit_fixtures)
+/python/fixtures

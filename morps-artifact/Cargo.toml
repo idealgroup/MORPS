@@ -1,0 +1,28 @@
+[package]
+name = "morps-artifact"
+version = "0.1.0"
+edition = "2024"
+
+# What a verifier of a deployed proof reads besides morps-core: the
+# artifact's format and admission, the modes, the call classification, the
+# proof file, the opening's leaves and its pricing (docs/module-hierarchy.md).
+# No prover code.
+
+[dependencies]
+morps-core = { path = "../morps-core" }
+morps-cart = { path = "../morps-cart" }
+morps-hash = { path = "../morps-hash" }
+morps-field = { path = "../morps-field" }
+
+[features]
+# The trailer's advice at a bare salt width, for the opening's tests.
+testing = ["morps-core/testing"]
+
+[dev-dependencies]
+# The tests' byte pins are `expect!` literals, which a run under
+# `UPDATE_EXPECT=1` re-pins in place (CONTRIBUTING.md, "Pins").
+expect-test = "1.5"
+morps-core = { path = "../morps-core", features = ["testing"] }
+
+[lints]
+workspace = true

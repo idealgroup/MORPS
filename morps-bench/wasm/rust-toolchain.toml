@@ -1,0 +1,8 @@
+# Threads in wasm need the standard library rebuilt with `+atomics`
+# (`-Z build-std`, `.cargo/config.toml`), which only nightly does. This
+# crate is outside the root workspace, so the root's pinned stable
+# toolchain (and its clippy ratchet) is untouched by it.
+[toolchain]
+channel = "nightly-2026-10-06"
+components = ["rust-src"]
+targets = ["wasm32-unknown-unknown"]

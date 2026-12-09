@@ -1,0 +1,43 @@
+[package]
+name = "morps-hash"
+version = "0.1.0"
+edition = "2024"
+
+# The one hash (sponge) implementation in the stack: the permutation
+# (hardware path where the target has it) and the duplex sponge built
+# on it. Everything that hashes — the Fiat-Shamir transcript,
+# Merkle trees, and the grind on the transcript — goes through here, so a recursive verifier
+# arithmetizes a single primitive. See docs/hash-function.md.
+
+[dependencies]
+# For `morps_field::ZipEq`, the length-checked zip (clippy.toml), and
+# `F128` with `ELEM_BYTES`, the payload slot's width and the PRG's draw.
+morps-field = { path = "../morps-field" }
+# Exposes the RAW permutation (f1600), which a fixed-mode hash API like
+# `sha3` cannot: the transcript needs a duplex (interleaved absorb and
+# squeeze), not just one-shot digests.
+# `asm` selects the ARMv8.2-SHA3 backend at runtime via cpufeatures.
+keccak = { version = "0.1", features = ["asm"] }
+rayon = "1.10"
+
+[features]
+# The reference check of a cap-based multi-open (`merkle::verify_cap_paths`),
+# for other crates' tests: a verifier checks paths in the interpreter's
+# `merkle.path` table (`morps_core::table`); and the one-shot leaf and cap
+# hashes and the tree from leaf digests, which only tests and benches call.
+testing = []
+
+[dev-dependencies]
+sha3 = { version = "0.10", features = ["asm"] }
+# The tests' deterministic generators (`morps_field::testing`).
+morps-field = { path = "../morps-field", features = ["testing"] }
+# This crate's own test-only items (the one-shot leaf and cap hashes, the
+# tree from leaf digests), for its integration tests, examples and benches.
+morps-hash = { path = ".", features = ["testing"] }
+
+[[bench]]
+name = "hash_bench"
+harness = false
+
+[lints]
+workspace = true

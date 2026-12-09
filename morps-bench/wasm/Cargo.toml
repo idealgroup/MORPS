@@ -1,0 +1,27 @@
+[package]
+name = "morps-bench-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "The bench in a browser page: morps-bench's workloads, threaded (wasm-bindgen-rayon)"
+publish = false
+
+# Its own workspace: built for wasm32 on nightly (rust-toolchain.toml),
+# never by the root's `cargo test --workspace` (README.md).
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The harness (`morps_bench::page`) and the workloads.
+morps-bench = { path = ".." }
+# The page's clock (`morps_core::testing::meter::install_clock`).
+morps-core = { path = "../../morps-core", features = ["testing"] }
+# Pinned: the wasm-bindgen CLI that post-processes the module must be this
+# exact version (build.sh checks).
+wasm-bindgen = "=0.2.129"
+# The thread pool, on Web Workers.
+wasm-bindgen-rayon = "1.3"
+
+[profile.release]
+panic = "abort"

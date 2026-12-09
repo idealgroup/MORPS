@@ -1,0 +1,7 @@
+# `expect-test` (the pins, CONTRIBUTING.md "Pins") patches a pin's file
+# under the workspace root, which it reads from this variable at run time.
+# Without it, it takes the topmost ancestor directory holding a
+# `Cargo.toml` -- for a worktree under `.claude/worktrees/`, the main
+# checkout, whose files it would rewrite instead.
+[env]
+CARGO_WORKSPACE_DIR = { value = "", relative = true }

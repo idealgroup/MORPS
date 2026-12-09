@@ -1,0 +1,22 @@
+[package]
+name = "morps-field"
+version = "0.1.0"
+edition = "2024"
+
+# F_{2^128} in the polynomial basis mod x^128 + x^7 + x^2 + x + 1 (the
+# "0x87" representation): the single field type of the MORPS stack. The
+# kernel is extracted from flock-core's gf2_128 (Irreducible/Succinct,
+# Apache-2.0 OR MIT) — measured fastest on M-series (1.56 ns reduced mul,
+# 1.25 ns unreduced MAC) vs the POLYVAL/Montgomery kernel it replaced.
+
+[dependencies]
+# The eq table's doubling passes split across cores past `EQ_PAR_MIN`.
+rayon = "1.10"
+
+[features]
+# The deterministic generators (`testing`), for tests, benches and
+# examples.
+testing = []
+
+[lints]
+workspace = true

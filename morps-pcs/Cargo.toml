@@ -1,0 +1,59 @@
+[package]
+name = "morps-pcs"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+# The MORPS polynomial commitment as a linear-query oracle with a
+# caller-specified or searched shape. Ligero over the LCH additive-NTT code
+# (morps-ntt) is the backend; no backend type appears in this crate's API.
+
+[dependencies]
+morps-core = { path = "../morps-core" }
+morps-sumcheck = { path = "../morps-sumcheck" }
+morps-artifact = { path = "../morps-artifact" }
+morps-field = { path = "../morps-field" }
+# The code the PCS commits under: the one NTT (`morps_ntt::transform` for the
+# commitment), whose matrix the fold reads through
+# `morps-cart`'s `Ntt` builtin.
+morps-ntt = { path = "../morps-ntt" }
+# So the PCS can describe its own fixed matrices (docs/cart-format.md).
+morps-cart = { path = "../morps-cart" }
+rayon = "1.10"
+morps-hash = { path = "../morps-hash" }
+
+[features]
+# The query phase's reference statement of a real opening
+# (`lookup_encode::opening`, `zk::Pcs::query_statement`), for other
+# crates' tests, a proof file's map for the tamper harness
+# (`morps_core::testing::tamper`), and the opening's typed proof
+# (`ZkProof`, `Pcs::proof_of`).
+testing = ["morps-core/testing", "morps-sumcheck/testing", "morps-artifact/testing"]
+
+[dev-dependencies]
+# The tests' byte pins are `expect!` literals, which a run under
+# `UPDATE_EXPECT=1` re-pins in place (CONTRIBUTING.md, "Pins").
+expect-test = "1.5"
+# `examples/pcs_mem.rs`'s counting allocator and clocks
+# (`morps_core::testing::meter`).
+morps-core = { path = "../morps-core", features = ["testing"] }
+morps-sumcheck = { path = "../morps-sumcheck", features = ["testing"] }
+# The commitment's tests invert a codeword (`inverse_transform`).
+morps-ntt = { path = "../morps-ntt", features = ["testing"] }
+# The commitment's tests check its paths against the reference
+# (`merkle::verify_cap_paths`).
+morps-hash = { path = "../morps-hash", features = ["testing"] }
+# This crate's own test-only helpers (`morps_core::cs::lift_batch`), for its
+# integration tests.
+morps-pcs = { path = ".", features = ["testing"] }
+
+# The integration tests are one binary, `tests/all.rs`, which declares each
+# file under `tests/` as a module: every test target links the crate and
+# all its dependencies, so one binary per file paid that link once a file.
+# A new test file is a new `mod` line in `tests/all.rs`, not a target here.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

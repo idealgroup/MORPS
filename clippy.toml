@@ -1,0 +1,12 @@
+# Workspace clippy configuration (CONTRIBUTING.md, "Code conventions").
+#
+# A truncating zip stops at the shorter side and drops the rest without a
+# word; in verifier code that is a check that never runs. Library code pairs
+# with the length-checked forms instead. Test, example and bench crates are
+# allowed the truncating form (an `allow` at their crate root, and
+# `cfg_attr(test, ...)` on each lib for its unit tests).
+disallowed-methods = [
+    { path = "core::iter::Iterator::zip", reason = "truncates at the shorter side; use morps_field::ZipEq::zip_eq (or zip_eq_lazy), or say why the lengths may differ" },
+    { path = "core::iter::zip", reason = "truncates at the shorter side; use morps_field::zip_eq (or zip_eq_lazy), or say why the lengths may differ" },
+    { path = "rayon::iter::IndexedParallelIterator::zip", reason = "truncates at the shorter side; use rayon's IndexedParallelIterator::zip_eq" },
+]

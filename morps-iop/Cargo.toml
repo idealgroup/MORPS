@@ -1,0 +1,65 @@
+[package]
+name = "morps-iop"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+[dependencies]
+# Shared field kernels, transcript, and MLE toolkit; Keccak-specific
+# layout, witness, and layers live here.
+morps-core = { path = "../morps-core" }
+morps-sumcheck = { path = "../morps-sumcheck" }
+morps-artifact = { path = "../morps-artifact" }
+morps-field = { path = "../morps-field" }
+# The additive NTT, the lookup-encode's code (`OpeningStatement::ntt`).
+morps-ntt = { path = "../morps-ntt" }
+# The matrix artifact format, for naming this chain's fixed matrices.
+morps-cart = { path = "../morps-cart" }
+# The permutation the witness images its states by; tests also pin the
+# sponge pass against it.
+morps-hash = { path = "../morps-hash" }
+rayon = "1.10"
+
+[features]
+# Test-only code, for this crate's integration tests and other crates':
+# the verifier-side helpers that lift a caller's values into a domain
+# (`region::bind::read_set`, `region::pipeline::{Sets::lift,
+# run_region_half}`), which only a test may use (docs/fixed-provenance.md
+# §2).
+testing = ["morps-core/testing", "morps-sumcheck/testing"]
+
+[dev-dependencies]
+# The tests' byte pins are `expect!` literals, which a run under
+# `UPDATE_EXPECT=1` re-pins in place (CONTRIBUTING.md, "Pins").
+expect-test = "1.5"
+# `region::fixed`'s unit tests run the fixed-bytes claims through the
+# generic decider; nothing in the library depends on the decider.
+morps-decider = { path = "../morps-decider", features = ["testing"] }
+# This crate's own test-only helpers, for its integration tests.
+morps-iop = { path = ".", features = ["testing"] }
+# The test-only items of the crates below that the tests call: the one-shot
+# leaf hashes, the registry's id lists, the enumerated pair plan.
+morps-hash = { path = "../morps-hash", features = ["testing"] }
+morps-artifact = { path = "../morps-artifact", features = ["testing"] }
+morps-cart = { path = "../morps-cart", features = ["testing"] }
+
+# Measurement programs (plain mains, no criterion -- multi-second
+# cells with custom tables, phase meters, and peak-alloc columns).
+[[bench]]
+name = "layer_bench"
+harness = false
+
+[[bench]]
+name = "field_bench"
+harness = false
+
+# The integration tests are one binary, `tests/all.rs`, which declares each
+# file under `tests/` as a module: every test target links the crate and
+# all its dependencies, so one binary per file paid that link once a file.
+# A new test file is a new `mod` line in `tests/all.rs`, not a target here.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

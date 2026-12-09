@@ -1,0 +1,31 @@
+[package]
+name = "morps-bench"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+description = "Bench a MORPS family: keygen, setup, check, prove and decide, time and memory by thread count"
+
+# The harness and the workloads without an application (`S`, `S₂`,
+# `{A, P}`), over the public `morps` crate. An application's workloads are
+# its own binary over `morps_bench::main` (README.md, "Bench").
+
+[dependencies]
+morps = { path = "../morps" }
+# The counting allocator, the CPU clock and the phase table
+# (`morps_core::testing::meter`), and the phase marks (`morps_core::probe`).
+morps-core = { path = "../morps-core", features = ["testing"] }
+# The parallel task size a cell may set (`morps_field::par::set_task_ns`).
+morps-field = { path = "../morps-field", features = ["testing"] }
+# A cell's thread pool.
+rayon = "1.10"
+# The machine's load, printed beside every timing (`getloadavg`), and a
+# thread's core (`sched_setaffinity`).
+libc = "0.2"
+
+# Every stage of `S` through the binary, once (`tests/smoke.rs`).
+[[test]]
+name = "smoke"
+path = "tests/smoke.rs"
+
+[lints]
+workspace = true

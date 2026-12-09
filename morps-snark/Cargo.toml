@@ -1,0 +1,99 @@
+[package]
+name = "morps-snark"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+# The level driver (`morps_snark::prove`, `morps_snark::verify`), the compiled
+# verifier system it proves, the artifact's writer, and the recursion over
+# the Keccak statement (`recursion`): the snark layer over the PCS
+# (docs/module-hierarchy.md).
+
+[dependencies]
+morps-core = { path = "../morps-core" }
+morps-sumcheck = { path = "../morps-sumcheck" }
+morps-artifact = { path = "../morps-artifact" }
+morps-pcs = { path = "../morps-pcs" }
+# The deployed proof is a proof over the Keccak statement: the chain, the
+# region tables, the dense layout and the stated opening are
+# morps-iop's; `recursion` holds the consumers, the selector statement,
+# the honest child and the setups above them.
+morps-iop = { path = "../morps-iop" }
+morps-cart = { path = "../morps-cart" }
+morps-hash = { path = "../morps-hash" }
+morps-field = { path = "../morps-field" }
+rayon = "1.10"
+
+[features]
+# The canned inputs at the pinned seed (`recursion::fixtures`), over
+# morps-iop's (`keccak::region::fixtures`), for tests and examples.
+fixtures = ["morps-core/testing", "morps-iop/testing"]
+# The on-disk level and the admission sweep (`testing`), for other
+# crates' tests; and `ChainProof::stats`, which reads `morps_hash::perm_count`.
+testing = ["fixtures", "morps-core/testing", "morps-sumcheck/testing", "morps-pcs/testing", "morps-iop/testing", "morps-hash/testing"]
+
+[dev-dependencies]
+# The tests' byte pins are `expect!` literals, which a run under
+# `UPDATE_EXPECT=1` re-pins in place (CONTRIBUTING.md, "Pins").
+expect-test = "1.5"
+# `tests/fixed_point.rs` runs a deployed proof's tape through the generic
+# decider and `examples/decide_dir.rs` measures it; nothing in the library
+# depends on the decider.
+morps-decider = { path = "../morps-decider", features = ["testing"] }
+# `recursion::case`'s unit test encodes a committed row with the one NTT.
+morps-ntt = { path = "../morps-ntt" }
+# The CART instance walk (`Matrix::apply_reference`), which
+# `tests/cart_slice_path.rs` and `tests/dense_packing.rs` hold the slice path to.
+morps-cart = { path = "../morps-cart", features = ["testing"] }
+# `tests/fixed_point.rs` and `examples/mem_phases.rs` meter the prover,
+# `examples/decide_dir.rs` the decider (`testing::meter`).
+morps-core = { path = "../morps-core", features = ["testing"] }
+morps-sumcheck = { path = "../morps-sumcheck", features = ["testing"] }
+# The file sweeps map proof files for the tamper harness
+# (`morps_pcs::testing::tamper`).
+morps-pcs = { path = "../morps-pcs", features = ["testing"] }
+morps-snark = { path = ".", features = ["testing"] }
+morps-iop = { path = "../morps-iop", features = ["testing"] }
+# `tests/fixed_point.rs` hashes the salted leaves one-shot (`hash_leaf_salted`).
+morps-hash = { path = "../morps-hash", features = ["testing"] }
+
+[[bench]]
+name = "pcs_layout"
+harness = false
+
+# The integration tests are one binary, `tests/all.rs`, which declares each
+# file under `tests/` as a module (morps-iop's `Cargo.toml` says why; a new
+# test file is a new `mod` line there). `fixed_point` stays a binary of
+# its own because it holds process-global state -- a
+# counting global allocator, process CPU time, the phase handler and deltas
+# of the global permutation counter -- which other tests running beside
+# it in one binary would move (`tests/all.rs`'s header). It is also the
+# suite's slow tier, so `test = false` keeps it out of `cargo test` and
+# `--tests`: the full tier names it (`--test fixed_point`;
+# CONTRIBUTING.md, "Before opening a PR").
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+name = "fixed_point"
+path = "tests/fixed_point.rs"
+test = false
+
+# The prover's peak heap against its budget (docs/prover-cost.md §8): one
+# test, alone in its process, since the counting allocator meters every
+# thread.
+[[test]]
+name = "prover_memory"
+path = "tests/prover_memory.rs"
+test = false
+
+# The proof system on the synthetic family
+# (docs/public-api.md §3.5): the slow tier, named by the gate.
+[[test]]
+name = "synthetic_family"
+path = "tests/synthetic_family.rs"
+test = false
+
+[lints]
+workspace = true

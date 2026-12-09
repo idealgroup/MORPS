@@ -1,0 +1,51 @@
+[package]
+name = "morps-decider"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+description = "The generic decider: run a verifier artifact's tape with matrices read from CART files."
+
+[dependencies]
+# For `morps_field::ZipEq`, the length-checked zip (clippy.toml).
+morps-field = { path = "../morps-field" }
+# The tape, the interpreter, and the Leaf trait.
+morps-core = { path = "../morps-core" }
+# The matrix files the leaves read.
+morps-cart = { path = "../morps-cart" }
+# A level's artifact: its admission, and the leaves its tape calls that
+# the artifact and one proof answer (the opening's row half, `pcs.p_hat`
+# at the seam). No prover code (docs/module-hierarchy.md).
+morps-artifact = { path = "../morps-artifact" }
+
+[features]
+# The narrower runs and the test oracles (`Decider::{run, run_proof,
+# walk, decide_claims, decide_owed}`), for this crate's tests and
+# other crates'. A caller deciding a proof has `Decider::decide`.
+# `Decider::run` is `morps_core::interp::run` with the leaves attached.
+testing = ["morps-core/testing"]
+
+[dev-dependencies]
+morps-decider = { path = ".", features = ["testing"] }
+# The tests' byte pins are `expect!` literals, which a run under
+# `UPDATE_EXPECT=1` re-pins in place (CONTRIBUTING.md, "Pins").
+expect-test = "1.5"
+# The tests resolve the PCS's test matrices (`cart::identity_artifact`)
+# and sweep a level's file (`testing::tamper::file_sweep`).
+morps-pcs = { path = "../morps-pcs", features = ["testing"] }
+# The engines' matrices its tests place and lift.
+morps-sumcheck = { path = "../morps-sumcheck", features = ["testing"] }
+# The on-disk level its tests decide (`testing::on_disk`).
+morps-snark = { path = "../morps-snark", features = ["testing"] }
+# `tests/end_to_end.rs` encodes a row with the one NTT.
+morps-ntt = { path = "../morps-ntt" }
+
+# The integration tests are one binary, `tests/all.rs`, which declares each
+# file under `tests/` as a module: every test target links the crate and
+# all its dependencies, so one binary per file paid that link once a file.
+# A new test file is a new `mod` line in `tests/all.rs`, not a target here.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

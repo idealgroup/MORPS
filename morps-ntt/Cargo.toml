@@ -1,0 +1,44 @@
+[package]
+name = "morps-ntt"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+authors = [
+    "Irreducible, Inc.",
+    "Succinct Labs",
+    "Benedikt Bunz",
+    "William Wang",
+]
+description = "The LCH additive NTT over F_{2^128}, the one NTT of MORPS: the encoding matrix by its basis, and the fast transform the PCS commits under."
+
+# Provenance: `transform` is flock's `ntt::additive_ntt_f128` (vendored from
+# https://github.com/succinctlabs/flock rev e636760, itself derived from
+# binius64's `NeighborsLastReference`). The licence headers on its files are
+# upstream's and are unchanged; local deltas are commented at each site with
+# "MORPS:".
+#
+# The workspace's lints and no more: `cargo clippy --all-targets` is
+# silent here. Keep it that way rather than adding an allow list.
+#
+# The one NTT of the workspace: `basis` is the
+# matrix by its basis tables, scalar, everything a verifier reads (the entry
+# formula, the rows `code.at` evaluates, the closed forms the fold reads);
+# `transform` is the fast transform the PCS commits with, whose provenance is
+# above. `morps-cart`'s `Ntt` node depends on this crate rather than keeping
+# a second implementation; this crate depends on the field and rayon alone,
+# so no cycle and no protocol enters a format reader through it.
+
+[dependencies]
+morps-field = { path = "../morps-field" }
+rayon = "1.10"
+
+[features]
+# `inverse_transform`, which only tests call (here and the commitment's).
+testing = []
+
+[dev-dependencies]
+# The tests' deterministic generators (`morps_field::testing`).
+morps-field = { path = "../morps-field", features = ["testing"] }
+
+[lints]
+workspace = true

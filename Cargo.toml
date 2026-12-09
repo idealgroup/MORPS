@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+
+# morps-ntt is flock's additive NTT, vendored at upstream rev e636760; the
+# licence headers on its files are upstream's.
+members = ["morps-field", "morps-hash", "morps-ntt", "morps-core", "morps-sumcheck", "morps-artifact", "morps-pcs", "morps-snark", "morps-iop", "morps-cart", "morps-decider", "morps", "morps-bench"]
+
+# One lint table for every crate (`[lints] workspace = true` in each). A
+# suppression says why: `#[allow(..., reason = "...")]`.
+[workspace.lints.rust]
+# Every public item is documented; clippy's and rustdoc's `-D warnings` deny one that is not.
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+
+# **The local check's profile**: release code, incremental codegen. The
+# full check (CONTRIBUTING.md, "Before opening a PR") runs its tests with
+# `--profile check-release`; `[profile.release]` itself is untouched, since
+# the benches and the deployed measurements are read from it. Measured
+# 2026-09-29 with `--lib --tests`, a one-line body edit to
+# `morps_core::mle::eq_table`: 50 s to rebuild under release, 11-12 s under
+# this (the 16 codegen units become incremental's 256). The slow binaries
+# ran no slower: fixed_point 20.5 s both, deployed 5.9 s vs 5.6 s,
+# aux_witness 3.9 s both. sccache does not cache incremental units, so a
+# fresh worktree's first build compiles the workspace crates itself (61 s,
+# the registry crates still hit the cache). CI keeps `--release`: it sets
+# CARGO_INCREMENTAL=0, which would override this anyway.
+[profile.check-release]
+inherits = "release"
+incremental = true
+
+# **The assertions' profile**: `check-release` with `debug-assertions` and
+# `overflow-checks` on — one optimised build in which every `debug_assert!`
+# runs, the slow binaries included. The gate's step 2 runs the whole suite
+# under it (CONTRIBUTING.md, "The gate"). A test that runs a prover over a
+# false statement on purpose declares it (`morps_core::honesty::dishonest`),
+# so the prover's honesty checks stand down there and nowhere else.
+# Measured 2026-10-05 against `check-release` on an M1 Max under a load of
+# 9-24, warm: the fast tier 12.5 s vs 11.7 s wall (CPU 58.8 s vs 58.6 s);
+# the two slow binaries 42-46 s vs 42 s wall (CPU 233-240 s vs 217-224 s);
+# `fixed_point` with a cold search cache 39.2 s vs 39.5 s. Its first build
+# compiles the workspace once more (82 s at four jobs).
+[profile.check-asserts]
+inherits = "check-release"
+debug-assertions = true
+overflow-checks = true

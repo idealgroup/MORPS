@@ -1,0 +1,161 @@
+# The gate from CONTRIBUTING.md. It runs locally before a merge; this
+# workflow triggers only by hand. Its steps are numbered to match.
+name: CI
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental compilation buys nothing on a fresh runner and inflates the
+  # cached target/ considerably.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  gate:
+    name: gate
+    # Apple Silicon (`macos-14` and later are arm64 images): the suite's
+    # kernels and timings are aarch64's NEON/PMULL paths; x86_64's run in
+    # the `x86_kernels` job (README.md "Platform").
+    runs-on: macos-14
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        # `rust-toolchain.toml` pins the version; rustup installs it on the
+        # first cargo call. Pinned rather than floating because the clippy
+        # ratchet counts lints and that count moves with the compiler. The
+        # versions are printed so a red build can be read against them.
+        run: |
+          rustup show active-toolchain
+          rustc --version && cargo --version && cargo clippy --version
+
+      - name: Cache cargo registry and target/
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          # Keyed on the lockfile, because the dependency graph is what the
+          # cache is really for: 155 external crates whose artifacts change
+          # only when Cargo.lock does. One cache is written per lockfile
+          # (an exact hit saves nothing back), which keeps target/ -- several
+          # GB once release, debug, doc and clippy artifacts are in it --
+          # from eating the repository's cache quota one run at a time. A
+          # lockfile change falls back to the previous cache and rebuilds
+          # what moved. If the quota ever becomes the problem, drop `target`
+          # from the paths and keep the registry: the registry is the cheap
+          # half of the win.
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: 0. Formatting and the docs guard
+        # rustfmt.toml's style, the toolchain's rustfmt; then, standard
+        # library only, every relative link resolves, every backticked
+        # workspace path exists, every format magic a current doc or
+        # comment names is the code's (scripts/docs-guard.py).
+        run: |
+          cargo fmt --all -- --check
+          python3 scripts/docs-guard.py
+
+      - name: 1. Test suite (workspace, release)
+        # `--lib --tests` rather than the bare command: the bare one also
+        # builds every example (to check they compile), ten release binaries
+        # that no test runs -- step 5's `--all-targets` clippy type-checks
+        # them, and step 4 builds the one it needs. `--tests` covers the
+        # libraries' and the `cart` binary's unit tests and the integration
+        # tests: one binary per crate (`tests/all.rs`). The three
+        # `morps-snark` keeps apart because they measure the process or
+        # hold the synthetic family are
+        # the slow tier and set `test = false`, so `--tests` skips them and
+        # the second command names them (`--tests` and `--test NAME` do not
+        # combine). Doc tests are not in `--tests`, so they run as a third,
+        # cheap command.
+        run: |
+          cargo test --workspace --release --lib --tests
+          cargo test -p morps-snark --release --test fixed_point --test prover_memory --test synthetic_family
+          cargo test --workspace --release --doc
+
+      - name: 2. Test suite (workspace, optimised with debug assertions)
+        # The same suite as step 1, both tiers, under `check-asserts`
+        # (root `Cargo.toml`): release code with `debug-assertions` and
+        # `overflow-checks` on, so every `debug_assert!` executes -- the
+        # round-recovery checks in the walkers (morps-core/src/channel.rs),
+        # the masked-domain invariants, the provers' own sums -- which
+        # release compiles out and step 1 cannot see. Optimised, so the
+        # slow binaries run here too: `fixed_point` included, whose fillers
+        # and refusal tests prove false statements on purpose.
+        #
+        # A test that runs a prover over a false statement on purpose (the
+        # tamper harness's lies, the dishonest-prover tests, the
+        # fixed-point setup's fillers) declares it with
+        # `morps_core::testing::dishonest`, and only the prover's honesty
+        # checks (`honest_assert!`) stand down inside it. Do not narrow
+        # this step to route around a failure -- fix the failure, or, if
+        # the prover is lying on purpose, scope it.
+        #
+        # Cost, measured 2026-10-05 against `check-release`: the fast tier
+        # 12.5 s vs 11.7 s, the slow binaries 42-46 s vs 42 s (warm search
+        # cache), plus one more workspace build (82 s at four jobs). It
+        # replaces an unoptimised debug run of the fast tier alone (72 s
+        # hot, without the slow binaries).
+        run: |
+          cargo test --workspace --profile check-asserts --lib --tests
+          cargo test -p morps-snark --profile check-asserts --test fixed_point --test prover_memory --test synthetic_family
+          cargo test --workspace --profile check-asserts --doc
+
+      - name: 3. Rustdoc (every warning denied)
+        # A public item without docs is one of them: `missing_docs` is a
+        # workspace lint (Cargo.toml).
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace
+
+      - name: 4. Python differential (artifact format and leaf ABI)
+        # The cross-language pin: the Rust emitter writes fixtures, the
+        # Python interpreter (python/README.md) must reach the same verdict.
+        # Standard library only -- the optional `galois` backend is not
+        # installed here on purpose.
+        run: |
+          python3 --version
+          cargo run -p morps-snark --example emit_fixtures --release
+          cd python
+          python3 -m morpsa.test_kats
+          python3 -m morpsa.run_fixtures
+
+      - name: 5. Clippy (no warnings)
+        # Every target, the `test = false` binaries too (`--all-targets`
+        # skips them); any warning fails the step.
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p morps-snark --test fixed_point --test prover_memory --test synthetic_family -- -D warnings
+
+      - name: 6. Other targets (wasm32 build)
+        # The libraries an embedder links, portable and simd128.
+        # Compiled only: the simd128 kernels' tests need a wasm32 runner.
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --release --target wasm32-unknown-unknown -p morps
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p morps
+
+  x86_kernels:
+    name: 6. Other targets (x86_64 kernels)
+    # The field's PCLMUL and the NTT's x86_64 and portable butterflies run
+    # only here; the gate job is aarch64's.
+    runs-on: macos-13
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          RUSTFLAGS: -C target-feature=+pclmulqdq
+        run: cargo test --release -p morps-field -p morps-ntt --lib
+

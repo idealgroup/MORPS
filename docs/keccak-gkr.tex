@@ -1,0 +1,637 @@
+% Status: normative spec of the Keccak chain as morps-iop runs it
+% (chain.rs, prover/, layout.rs, weight.rs cite sections here): the
+% layout, the round matrix, the layer sumchecks with every terminal below
+% the output layer deferred as a claim about m, and the chain's
+% accumulation. Code wins until this file is fixed. Last checked against
+% code 2026-10-05.
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage[margin=1.1in]{geometry}
+
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{definition}[lemma]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[lemma]{Remark}
+
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\K}{\mathbb{K}}
+\newcommand{\eqf}{\mathrm{eq}}
+\newcommand{\fives}{\mathrm{r}_5}
+\newcommand{\ind}[1]{\left[\,#1\,\right]}
+\newcommand{\rc}{\mathrm{rc}}
+\newcommand{\supp}{\mathrm{supp}}
+
+\title{A GKR circuit for $\textsc{Keccak-}p[1600,d]$:\\ layout, round matrix, layer sumchecks and the accumulation}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent
+This note fixes the arithmetization of the Keccak permutation family
+($\textsc{Keccak-}f[1600]$ for SHA-3, $\textsc{Keccak-}p[1600,12]$ for
+KangarooTwelve) as a GKR circuit over a binary field. It specifies the bit
+layout, the round matrix and its tensor structure, the layer decomposition,
+the exact sumcheck run per layer, how each layer's claim is handed to the
+layer below, and the accumulation that discharges every layer's claim about
+the round matrix.
+Throughout, the base field is $\F_2$ (state bits), and all challenges,
+sumcheck messages, and multilinear-extension evaluations live in an extension
+$\K = \F_{2^\kappa}$. Since $\mathrm{char}\,\K = 2$, subtraction is addition;
+we write $+$ everywhere.
+
+\section{Preliminaries and notation}
+
+For $\tau \in \K^n$, $b \in \{0,1\}^n$ (or $\tau' \in \K^n$),
+\[
+\eqf_n(\tau, \tau') \;=\; \prod_{i=0}^{n-1}\bigl(1 + \tau_i + \tau'_i\bigr),
+\]
+the multilinear extension of the Kronecker delta: in characteristic $2$,
+$\tau_i\tau'_i + (1+\tau_i)(1+\tau'_i) = 1 + \tau_i + \tau'_i$, the cross
+terms cancelling. For a table
+$t : \{0,1\}^n \to \K$ we write $\widetilde t$ for its multilinear extension,
+$\widetilde t(\tau) = \sum_b \eqf_n(\tau,b)\, t(b)$. Integers are identified
+with their little-endian bit strings; $\eqf_6(\tau, z)$ for $z \in \mathbb{Z}_{64}$
+means $\eqf_6$ evaluated at the bits of $z$, a product of six factors each of
+which is $\tau_i$ or $1+\tau_i$.
+
+Two standing gadgets on small axes. The \emph{range-5 indicator} on $3$ bits
+(valid iff the index $c = c_0 + 2c_1 + 4c_2$ satisfies $c \le 4$, i.e.\
+$\neg(c_2 \wedge (c_1 \vee c_0))$) has multilinear extension
+\begin{equation}\label{eq:range5}
+\fives(\tau) \;=\; 1 + \tau_2\tau_1 + \tau_2\tau_0 + \tau_2\tau_1\tau_0 .
+\end{equation}
+The \emph{rotation kernels} on $6$ bits, for $k \in \mathbb{Z}_{64}$, are
+\begin{equation}\label{eq:ck}
+c_k(\tau, \tau') \;=\; \sum_{z \in \mathbb{Z}_{64}} \eqf_6(\tau, z)\,\eqf_6(\tau', z - k),
+\qquad \text{indices mod } 64 .
+\end{equation}
+$c_k$ is the bilinear MLE of the cyclic-shift matrix $R^k$
+(\S\ref{sec:matrix}). To evaluate: build the two length-$64$ tables
+$\eqf_6(\tau,\cdot)$, $\eqf_6(\tau',\cdot)$ ($\approx 2 \times 62$
+multiplications each) and read every needed $c_k$ off as a cyclic
+correlation. There is no length-$64$ multiplicative FFT in characteristic~$2$
+($Z^{64} + 1 = (Z+1)^{64}$), and none is needed at this size: computing all
+$64$ correlations directly costs $64^2$ multiplications.
+
+\section{The permutation}\label{sec:perm}
+
+The state is $A[x][y][z] \in \F_2$ with $x, y \in \mathbb{Z}_5$,
+$z \in \mathbb{Z}_{64}$. Keccak's \emph{row} is the $5$-bit slice with fixed
+$(y,z)$, varying $x$; its \emph{column} has fixed $(x,z)$, varying $y$; its
+\emph{lane} has fixed $(x,y)$, varying $z$. Round $i$ is
+$\iota_i \circ \chi \circ \pi \circ \rho \circ \theta$ where, with all index
+arithmetic mod $5$ (in $x,y$) and mod $64$ (in $z$):
+\begin{align}
+\theta:\quad & A'[x][y][z] = A[x][y][z] + \textstyle\sum_{y'} A[x-1][y'][z] + \sum_{y'} A[x+1][y'][z-1], \label{eq:theta}\\
+\rho:\quad   & A'[x][y][z] = A[x][y][z - r[x][y]], \label{eq:rho}\\
+\pi:\quad    & A'[x][y][z] = A[x+3y][x][z], \label{eq:pi}\\
+\chi:\quad   & A'[x][y][z] = A[x][y][z] + A[x+2][y][z] + A[x+1][y][z]\cdot A[x+2][y][z], \label{eq:chi}\\
+\iota_i:\quad& A'[0][0][z] = A[0][0][z] + \rc_i[z], \quad \text{other lanes unchanged.} \nonumber
+\end{align}
+$\chi$ is the unique nonlinear step, of algebraic degree $2$, acting along
+rows; note $a + (1+b)c = a + c + bc$ gives the form \eqref{eq:chi}. The
+rotation offsets $r[x][y]$ (mod $64$):
+\begin{center}
+\begin{tabular}{c|ccccc}
+ & $x{=}0$ & $x{=}1$ & $x{=}2$ & $x{=}3$ & $x{=}4$\\\hline
+$y{=}0$ & 0 & 1 & 62 & 28 & 27\\
+$y{=}1$ & 36 & 44 & 6 & 55 & 20\\
+$y{=}2$ & 3 & 10 & 43 & 25 & 39\\
+$y{=}3$ & 41 & 45 & 15 & 21 & 8\\
+$y{=}4$ & 18 & 2 & 61 & 56 & 14
+\end{tabular}
+\end{center}
+Equivalently $r = t(t{+}1)/2 \bmod 64$ along the orbit of $(1,0)$ under
+$\left(\begin{smallmatrix}0&1\\2&3\end{smallmatrix}\right) \in GL_2(\mathbb{Z}_5)$,
+with $r[0][0]=0$. The round constants $\rc_0,\dots,\rc_{23}$ (lane values,
+hex):
+\begin{center}\small
+\begin{tabular}{llll}
+\texttt{0000000000000001} & \texttt{0000000000008082} & \texttt{800000000000808A} & \texttt{8000000080008000}\\
+\texttt{000000000000808B} & \texttt{0000000080000001} & \texttt{8000000080008081} & \texttt{8000000000008009}\\
+\texttt{000000000000008A} & \texttt{0000000000000088} & \texttt{0000000080008009} & \texttt{000000008000000A}\\
+\texttt{000000008000808B} & \texttt{800000000000008B} & \texttt{8000000000008089} & \texttt{8000000000008003}\\
+\texttt{8000000000008002} & \texttt{8000000000000080} & \texttt{000000000000800A} & \texttt{800000008000000A}\\
+\texttt{8000000080008081} & \texttt{8000000000008080} & \texttt{0000000080000001} & \texttt{8000000080008008}
+\end{tabular}
+\end{center}
+Every $\rc_i$ is supported on $z \in \{0,1,3,7,15,31,63\}$, i.e.\ on
+$z = 2^j - 1$ (LFSR placement); each has Hamming weight at most $7$. This is
+used in \S\ref{sec:verifier}.
+
+$\textsc{Keccak-}p[1600,d]$ runs rounds $c, c{+}1, \dots, 23$ where
+$c = 24 - d$: SHA-3/SHAKE use $d = 24$ ($c = 0$), KangarooTwelve
+(TurboSHAKE128) uses $d = 12$ ($c = 12$).
+
+\paragraph{Hash structure.}
+SHA3-$n$ is the sponge over $\textsc{Keccak-}f[1600]$ with capacity $2n$ and
+padding $\mathtt{pad10^*1}$ with domain suffix; K12 is a Sakura tree hash over
+TurboSHAKE128 with $8192$-byte chunks. In both cases the circuit below proves
+a \emph{batch of permutation invocations}: the witness is the table of all
+initial states, the output is the table of all final states. Sponge and tree
+chaining (final state of one call xored with the next message block equals
+the next initial state; digest extraction) is $\F_2$-affine in committed
+tables and is imposed by the level's selector statement around this circuit
+(\texttt{docs/selector-level.md}, \texttt{docs/global-circuit.md}). It is out
+of scope here.
+
+\section{Bit layout}\label{sec:layout}
+
+Let $H = 2^\nu$ be the number of permutation invocations proved in one
+circuit. All GKR layers are tables on the cube
+\[
+b \;=\; (b_H,\, b_y,\, b_x,\, b_z) \;\in\; \{0,1\}^{\nu} \times \{0,1\}^{3} \times \{0,1\}^{3} \times \{0,1\}^{6},
+\qquad n := \nu + 12,
+\]
+where $b_H$ selects the invocation, $b_y$ the row index $y$, $b_x$ the column
+index $x$, and $b_z$ the lane position $z$ (this is the aligned MLE
+$w(b_h, b_r, b_c, b_b)$: rows $\leftrightarrow y$, columns
+$\leftrightarrow x$). Bit $A_h[x][y][z]$ of invocation $h$ is stored at index
+$(\mathrm{bits}(h), \mathrm{bits}(y), \mathrm{bits}(x), \mathrm{bits}(z))$,
+little-endian. We write $s = (b_y, b_x, b_z)$ for the $12$ state variables,
+so a layer is $w(b_H, s)$, with $2^{12} = 4096$ slots per invocation for
+$1600$ state bits. The implementation writes a point on this cube as a
+vector LSB-first, in index-layout order with the low bit first: the six
+$z$ coordinates (low bit in slot $0$), then the three $x$, the three $y$,
+and the $\nu$ instance coordinates last; a sumcheck round writes its
+challenge to the slot of the bit it binds, so the tuple order
+$(b_H, b_y, b_x, b_z)$ of this document is the reverse of that vector.
+
+\emph{Padding convention:} every layer table is identically $0$ at all
+invalid indices ($x \ge 5$ or $y \ge 5$). This holds automatically for every
+internal layer (the round matrix of \S\ref{sec:matrix} has zero rows and
+columns there) and is required of the committed witness. All wiring
+predicates carry the indicator \eqref{eq:range5} on input $y$-variables, so
+invalid slots never contribute to any sum.
+
+
+\section{The round matrix}\label{sec:matrix}
+
+Group each round as (nonlinear $\chi$, add constant, then \emph{next}
+round's linear part). The linear part is the same in every round:
+$L = \pi \circ \rho \circ \theta$, a $1600 \times 1600$ matrix over $\F_2$
+which we embed as $m \in \F_2^{4096 \times 4096}$ by zero rows/columns at
+invalid indices.
+
+\paragraph{Entries.}
+Fix an output lane $\ell = (x,y)$ and let
+\[
+(u, v) \;=\; (x + 3y \bmod 5,\; x), \qquad r_\ell \;=\; r[u][v]
+\]
+be its $\pi$-source lane and that lane's $\rho$ offset. Composing
+\eqref{eq:theta}--\eqref{eq:pi}:
+\begin{equation}\label{eq:mrow}
+(mA)[x][y][z] \;=\; A[u][v][z - r_\ell]
+\;+\; \sum_{y'=0}^{4} A[u-1][y'][z - r_\ell]
+\;+\; \sum_{y'=0}^{4} A[u+1][y'][z - r_\ell - 1].
+\end{equation}
+So $m$ has exactly $11$ ones per (valid) row, and---the useful accident---%
+only \emph{two distinct rotation amounts per row}: $r_\ell$ on $6$ of the
+sources, $r_\ell + 1$ on the other $5$.
+
+\paragraph{Tensor structure.}
+Let $R \in \F_2^{64\times 64}$ be the cyclic shift, $(R)_{z, z'} = \ind{z = z' + 1}$.
+Writing lane-space $\otimes$ $z$-space, \eqref{eq:mrow} reads
+\begin{equation}\label{eq:fifty}
+m \;=\; \sum_{\ell \in \mathrm{Lanes}} \Bigl( e_\ell\, a_\ell^{\!\top} \Bigr) \otimes R^{\,r_\ell}
+\;+\; \Bigl( e_\ell\, b_\ell^{\!\top} \Bigr) \otimes R^{\,r_\ell + 1},
+\qquad
+\begin{aligned}
+a_\ell &= e_{(u,v)} + \mathbf{1}_{\mathrm{col}\,u-1},\\
+b_\ell &= \mathbf{1}_{\mathrm{col}\,u+1},
+\end{aligned}
+\end{equation}
+a sum of $50$ pure tensors: each term is (rank-one lane matrix) $\otimes$
+(power of one circulant). Here $\mathbf{1}_{\mathrm{col}\,c}$ is the $0/1$
+vector supported on the five valid lanes with $x$-coordinate $c$. Since
+every step commutes with the global $z$-rotation $I \otimes R$, $m$ lives in
+$M_{25}(\F_2[Z]/(Z^{64}+1))$; \eqref{eq:fifty} is its expansion with
+$\theta$ contributing tensor rank $3$
+($\theta = I \otimes I \otimes I + S \otimes J \otimes I + S^{-1} \otimes J \otimes R$
+with $S$ the mod-$5$ shift and $J$ the all-ones $5\times 5$ matrix). $m$ is
+\emph{not} a single tensor product---$\rho$'s lane-dependent exponents are
+the obstruction, and this is irremovable: re-phasing lanes to cancel $\rho$
+fails because $\sum_{t=1}^{24} t(t{+}1)/2 \equiv 40 \not\equiv 0 \pmod{64}$.
+
+\paragraph{Bilinear MLE.}
+The lane factors extend, using \eqref{eq:range5} (input-side $y$ is free in
+the column terms, and the sum of $\eqf_3$ over valid $y$ \emph{is} $\fives$):
+\begin{equation}\label{eq:abtilde}
+\widetilde a_\ell(\sigma_y, \sigma_x) = \eqf_3(\sigma_y, v)\,\eqf_3(\sigma_x, u) + \fives(\sigma_y)\,\eqf_3(\sigma_x, u{-}1),
+\qquad
+\widetilde b_\ell(\sigma_y, \sigma_x) = \fives(\sigma_y)\,\eqf_3(\sigma_x, u{+}1),
+\end{equation}
+and with the kernels \eqref{eq:ck},
+\begin{equation}\label{eq:mtilde}
+\widetilde m(\tau_s; \sigma_s) \;=\; \sum_{\ell = (x,y)} \eqf_3(\tau_y, y)\,\eqf_3(\tau_x, x)
+\Bigl[ \widetilde a_\ell(\sigma_y, \sigma_x)\, c_{r_\ell}(\tau_z, \sigma_z)
+     + \widetilde b_\ell(\sigma_y, \sigma_x)\, c_{r_\ell+1}(\tau_z, \sigma_z) \Bigr].
+\end{equation}
+At most $40$ distinct kernel indices occur
+($\{r_\ell\} \cup \{r_\ell + 1\}$ overlap in $10$ values).
+Equation \eqref{eq:mtilde} is the matrix's structure; no verifier
+evaluates it in that form. A native verifier computes
+$\widetilde m(\tau_s;\sigma_s)$ as one application of $m$ to the table
+$\eqf_{12}(\sigma_s,\cdot)$ dotted with $\eqf_{12}(\tau_s,\cdot)$
+(\texttt{chain::map\_value}); the decider reads $m$ from its CART file,
+\texttt{keccak.m} (\texttt{docs/matrix-catalog.md}).
+
+\paragraph{Pulled-back weight.}
+For a state weight $V$ and $P = m^{\!\top} V$,
+\begin{equation}\label{eq:ptilde}
+\widetilde P(\sigma'_s) \;=\; \sum_{s} V(s)\,\widetilde m(s;\sigma'_s),
+\qquad\text{so}\qquad
+\widetilde P(\sigma'_s) = \widetilde m(p;\sigma'_s) \;\text{ when } V = \eqf_{12}(p,\cdot).
+\end{equation}
+This is why a layer's terminal is a claim about $m$ (\S\ref{sec:interior}).
+
+\paragraph{Transpose pullback (prover).}
+The prover repeatedly forms $P = m^{\!\top} V$ for a table
+$V : \{0,1\}^{12} \to \K$. Apply the transposed steps in reverse,
+$P = \theta^{\!\top} \rho^{\!\top} \pi^{\!\top} V$:
+\begin{align*}
+(\pi^{\!\top} V)[u][v] &= V[\,v\,][\,2(u - v) \bmod 5\,] && \text{(relabel lanes)},\\
+(\rho^{\!\top} V)[u][v][z] &= V[u][v][z + r[u][v]] && \text{(inverse rotations)},\\
+(\theta^{\!\top} V)[x][y][z] &= V[x][y][z] + \textstyle\sum_{y'} V[x{+}1][y'][z] + \sum_{y'} V[x{-}1][y'][z{+}1].
+\end{align*}
+Computing column sums of $V$ once, this is $O(2^{12})$ $\K$-additions
+total---no multiplications, since $m$'s entries are $1$. Prover-side, the
+matrix therefore costs (per layer) a pass over a $4096$-vector.
+
+\section{Circuit structure}\label{sec:circuit}
+
+Let $d \in \{24, 12\}$, $c = 24 - d$, and let
+$x^{\mathrm{wit}} : \{0,1\}^n \to \F_2$ be the committed witness table of
+initial states (zero-padded, boolean). Define, per the grouping above,
+\begin{equation}\label{eq:layers}
+w_0 = m\, x^{\mathrm{wit}}, \qquad
+w_i = m\bigl( \chi(w_{i-1}) + \rc_{c+i-1} \bigr) \;\; (1 \le i \le d-1), \qquad
+y^{\mathrm{out}} = \chi(w_{d-1}) + \rc_{23},
+\end{equation}
+where $m$ and $\chi$ act on the state variables $s$ of every invocation
+simultaneously ($M = I_H \otimes m$), and $\rc_j$ denotes the state vector
+supported on lane $(0,0)$, broadcast across $b_H$. Then
+$y^{\mathrm{out}} = \textsc{Keccak-}p[1600,d](x^{\mathrm{wit}})$
+invocation-wise: the initial linear layer is applied ``for free'' inside the
+witness reduction (\S\ref{sec:witness}), each of the $d-1$ interior layers
+carries one $\chi{+}\iota$ and the next round's linear part, and one bare
+nonlinear layer sits at the top. Every $w_i$ is a boolean table ($m$, $\chi$,
+$\rc$ preserve $\F_2$-valuedness), which the prover exploits
+(\S\ref{sec:costs}) and which means no internal range checks are needed;
+booleanity must be enforced only on $x^{\mathrm{wit}}$ (syntactically, if the
+PCS commits $\F_2$-vectors natively, else by one zerocheck of
+$x^{\mathrm{wit}}(x^{\mathrm{wit}}+1)$).
+
+In MLE terms, with shifts acting on the $b_x$ axis, define for
+$j \in \{0,1,2\}$ the shifted views
+\[
+w^{(j)}(b_H, b_y, b_x, b_z) \;=\;
+\begin{cases}
+w(b_H, b_y, (x + j) \bmod 5, b_z), & b_x = x \le 4,\\
+0, & b_x \in \{5,6,7\},
+\end{cases}
+\]
+(tables, not new commitments; $w^{(0)} = w$). Then \eqref{eq:chi} reads
+\begin{equation}\label{eq:chimle}
+\chi(w) \;=\; w + w^{(2)} + w^{(1)} \cdot w^{(2)} \qquad \text{pointwise on } \{0,1\}^n .
+\end{equation}
+The deployed chain fixes $d = 24$, $c = 0$ (\texttt{chain::D}): one output
+layer, $23$ interior layers and the witness layer, $25$ sumchecks of
+$n = \nu + 12$ variables on one transcript, then the accumulation of
+\S\ref{sec:accum}. The formulas below hold for any $d$.
+
+\section{The interactive reduction}\label{sec:layer}
+
+Every layer is one sumcheck on a claim about the layer above it, read in
+the binding order of \S\ref{sec:order}. The verifier never materializes a
+table: each layer's weight is either a closed form (the output layer) or
+deferred as a claim about $m$ (every layer below it).
+
+\paragraph{The two compressed rounds.}
+A round sends a compressed tail; the verifier reconstructs the dropped
+coefficient from the incoming claim, so the round's sum identity holds by
+construction and no per-round check is emitted. Write $\sigma$ for the
+incoming claim and $r$ for the round's challenge.
+
+\emph{The eq-stripped round} (the instance rounds of the output and
+interior layers). The integrand carries $\eqf_\nu(\tau_H, b_H)$, so the
+round polynomial factors as $\eqf(\tau_k, X)\,q_k(X)$ with
+$\deg q_k \le 2$. The prover sends $(q_{k,1}, q_{k,2})$ (\texttt{EqTail})
+and the claim tracked is $q_k(r)$, not $\eqf(\tau_k, r)\,q_k(r)$:
+\begin{equation}\label{eq:stripped}
+q_{k,0} \;=\; \sigma + \tau_k \sum_{j \ge 1} q_{k,j}, \qquad
+\sigma' \;=\; q_{k,0} + r \sum_{j\ge 1} q_{k,j}\, r^{\,j-1}.
+\end{equation}
+The incoming claim reaches the outgoing one with coefficient one, so by
+induction no $\eqf_\nu(\tau_H, \sigma^\ast_H)$ prefix appears in any
+terminal below, and $\tau_H$ binds through the recovery alone.
+
+\emph{The sum-recovery round} (the dense rounds). The prover sends $c_0$
+and $c_2, \dots, c_D$ (\texttt{DenseTail}, \texttt{WitDenseTail}); the
+missing coefficient is recovered from the sum rule, which in
+characteristic two reads $\sigma = g(0) + g(1)$:
+\begin{equation}\label{eq:sumrec}
+c_1 \;=\; \sigma + \sum_{j \ge 2} c_j, \qquad
+\sigma' \;=\; c_0 + r\,c_1 + r^2 \sum_{j \ge 2} c_j\, r^{\,j-2}.
+\end{equation}
+Here the incoming claim reaches the outgoing one with coefficient $r$.
+Both recoveries are \texttt{morps\_core::round}, shared by every
+sumcheck in the workspace (\texttt{docs/sumcheck-kernels.md} \S1).
+
+\subsection{Output layer}\label{sec:top}
+
+The level's \texttt{Hashes} selector lands one claim on
+$y^{\mathrm{out}}$: an instance point $\tau_H$, a state weight $V$ that
+vanishes at invalid cells, and a value $\gamma$,
+$\gamma = \sum_{b_H} \eqf_\nu(\tau_H, b_H)\,\langle V, y^{\mathrm{out}}_{b_H}\rangle$.
+$V$ is the selector's terms, $V = \sum_t \mathrm{scale}_t\,\pi_t$, each
+$\pi_t$ a region accessor's weight at its own point
+(\texttt{region::select::WeightTerm}, \texttt{docs/selector-level.md}). By
+\eqref{eq:layers} and \eqref{eq:chimle},
+\begin{equation}\label{eq:topid}
+\gamma + \kappa_{\mathrm{out}}
+\;=\; \sum_{b} \eqf_\nu(\tau_H, b_H)\, V(s)\,
+\Bigl[ w_{d-1} + w_{d-1}^{(2)} + w_{d-1}^{(1)} w_{d-1}^{(2)} \Bigr](b),
+\qquad \kappa_{\mathrm{out}} = \langle V, \rc_{23} \rangle .
+\end{equation}
+The sumcheck starts from $\gamma + \kappa_{\mathrm{out}}$, runs $\nu$
+eq-stripped instance rounds and nine dense rounds, and stops early
+(\S\ref{sec:order}) on the five slices $v_c$. Its terminal is the one
+identity a layer states:
+\begin{equation}\label{eq:terminal}
+\sigma \;+\; \sum_{c<5} \widetilde V(\rho_{zy}, c)\, \bigl(v_c + v_{c+2} + v_{c+1} v_{c+2}\bigr) \;=\; 0,
+\end{equation}
+indices mod $5$, with $\widetilde V(\rho_{zy}, c)$ the weight folded at
+the nine dense challenges: five outputs of one \texttt{level.expanded\_mle}
+call on the terms' stack (\texttt{region::select::output\_call}). At \texttt{Native} the identity is
+decided; at \texttt{Padded} it is a row of the verifier system, of hidden
+degree $2$: the bracket's one product is of two sent slices
+(\texttt{docs/zk-pads.md} \S4).
+
+\paragraph{Round-constant offsets.}\label{sec:verifier}
+$\kappa_{\mathrm{out}}$ is the same call's sixth output, the weight summed
+over lane $(0,0)$'s cells at the constant's set bits, at most seven
+(\S\ref{sec:perm}). The call reads the lanes at the points the rounds
+draw, so the verifier starts the rounds from $\gamma$ and adds
+$\kappa_{\mathrm{out}}\prod_j \rho_j$ over the nine dense rounds at the
+terminal, which is the same identity: a sum round carries its claim with
+coefficient $\rho$, an eq-stripped one with one. The interior layers' offsets are not computed at
+all; they ride the layer's claim about $m$ (\S\ref{sec:interior}).
+
+\subsection{The outgoing claim}\label{sec:batch}
+
+Every layer ends on five slices,
+$v_c = \widetilde{w_{i-1}}(\sigma^\ast_H, \sigma^\ast_y, c, \sigma^\ast_z)$,
+$c = 0, \dots, 4$, the $x$ variables never bound (\S\ref{sec:order}). The
+verifier squeezes the three $x$ coordinates,
+\begin{equation}\label{eq:outgoing}
+\sigma_x \;=\; (x_2, x_1, x_0), \qquad
+\mathrm{out} \;=\; \sum_{c<5} \eqf_3(\sigma_x, c)\, v_c
+\end{equation}
+(\texttt{weight::lanes\_at}, six multiplications), the plain evaluation
+claim $\widetilde{w_{i-1}}(\sigma^\ast_H, \sigma^\ast_y, \sigma_x, \sigma^\ast_z) = \mathrm{out}$
+that the layer below takes. A wrong slice vector and the true one differ
+as multilinear polynomials in $x$, so the error is $3/|\K|$.
+
+The outgoing claim does not depend on the layer's running claim: the
+layers do not chain through it, and their claims about $m$ are
+independent of each other.
+
+\subsection{Interior layer $i$ \; ($d-1 \ge i \ge 1$)}\label{sec:interior}
+
+Incoming: the plain claim $(\tau_H, p; \gamma)$ on $w_i$, $p$ its twelve
+state coordinates. Substituting $w_i = m(\chi(w_{i-1}) + \rc_{c+i-1})$:
+
+\begin{lemma}[Layer identity]\label{lem:layer}
+With $V = \eqf_{12}(p, \cdot)$, $P = m^{\!\top} V$ and
+$\kappa = \langle V,\, m\,\rc_{c+i-1} \rangle$,
+\begin{equation}\label{eq:layerid}
+\gamma + \kappa \;=\; \sum_{b} \eqf_\nu(\tau_H, b_H)\; P(s)\;
+\Bigl[ w_{i-1} + w_{i-1}^{(2)} + w_{i-1}^{(1)} w_{i-1}^{(2)} \Bigr](b).
+\end{equation}
+\end{lemma}
+\begin{proof}
+$\sum_{b_H,s} \eqf\, V\, w_i
+= \sum_{b} \eqf\, P\, \chi(w_{i-1}) + \langle P, \rc\rangle$
+and $\langle P, \rc \rangle = \langle V, m\,\rc \rangle$; apply
+\eqref{eq:chimle}. Padded cells contribute nothing: $m$ has zero columns
+there, and the shifted views vanish.
+\end{proof}
+
+The prover materializes $P$ by the transpose pullback of
+\S\ref{sec:matrix}. The verifier does not evaluate $\widetilde P$ and
+does not compute $\kappa$: the sumcheck runs from $\gamma$ alone, through
+$\nu$ eq-stripped and nine dense rounds to the five slices, and its
+terminal is \emph{deferred}. By \eqref{eq:ptilde},
+$\widetilde P(\rho_{zy}, c) = \widetilde m(p; (\rho_{zy}, c))$, and
+$\kappa = \sum_z \rc[z]\,\widetilde m(p; (z, 0, 0))$, which reaches the
+terminal with coefficient
+\[
+A \;=\; \prod_{b<6} \rho_{z,b} \prod_{b<3} \rho_{y,b},
+\]
+the product of the dense challenges (each sum-recovery round multiplies
+the incoming claim by its challenge, \eqref{eq:sumrec}). So the running
+claim $\sigma$ at the terminal satisfies
+\begin{equation}\label{eq:mclaim}
+\sigma \;=\; \sum_{c<8} \widetilde m\bigl(p;\, (\rho_{zy}, c)\bigr)\, B_c
+\;+\; A \sum_{z} \rc_{c+i-1}[z]\; \widetilde m\bigl(p;\, (z, 0, 0)\bigr),
+\qquad B_c = v_c + v_{c+2} + v_{c+1} v_{c+2},
+\end{equation}
+with $B_c = 0$ on the three ghost lanes. This is a claim about $m$: row
+point $p$, column weight
+\[
+w_i(c) \;=\; \eqf_9\bigl(\rho_{zy}, c_{zy}\bigr)\, B_{c_x} \;+\; A\;\rc_{c+i-1}(c_z)\,\ind{c_x = c_y = 0},
+\]
+the $\chi$ bracket as the table of the $x$ block and the round constant
+as a second column term at the origin (\texttt{chain::interior\_claim}).
+The layer hands it to the accumulation (\S\ref{sec:accum}) and checks
+nothing. The bracket's one product per lane is the only place a layer is
+nonlinear: one product of two sent slices a lane, hidden degree $2$
+under the pads (\texttt{docs/zk-pads.md} \S4).
+
+\subsection{Witness layer}\label{sec:witness}
+
+Incoming: the last interior layer's plain claim $(\tau_H, p; \gamma)$ on
+$w_0 = m\, x^{\mathrm{wit}}$, plus any claims on $x^{\mathrm{wit}}$ the
+level restates into it (the split's $X$ half,
+\texttt{docs/selector-level.md}) and committed riders. With
+$P_0 = m^{\!\top} V$ (the initial linear layer, paid here by one more
+pullback),
+\[
+\gamma + \sum_{j} \lambda_j v_j \;=\; \sum_b \Bigl[\eqf_\nu(\tau_H, b_H)\, P_0(s) + \sum_j \lambda_j\, \eqf_n(p_j, b)\Bigr]\, x^{\mathrm{wit}}(b),
+\]
+$(p_j, v_j)$ the restated claims, their weights $\lambda_j$ entries
+$1..n$ of the eq tensor at squeezed coordinates (\texttt{prover::restated\_weights};
+the incoming claim keeps weight $1$). The layer binds all $n = \nu + 12$
+coordinates in dense rounds of degree $2$ (\texttt{WitDenseTail}), the
+instance rounds included, each round followed by the riders' scalars,
+and lands on the single leaf $\ell = \widetilde{x^{\mathrm{wit}}}(r)$
+(\texttt{WitnessLeaf}). The terminal
+\[
+\sigma \;=\; \Bigl[\eqf_\nu(\tau_H, r_H)\,\widetilde m(p; r_s) + \sum_j \lambda_j\,\eqf_n(p_j, r)\Bigr]\,\ell
+\]
+is not checked: the restated part is the verifier's own number, and what
+is left,
+\[
+\sigma + \sum_j \lambda_j\, \eqf_n(p_j, r)\, \ell \;=\; \bigl(\eqf_\nu(\tau_H, r_H)\,\ell\bigr)\; \widetilde m(p; r_s),
+\]
+is the tail's claim about $m$, with the scale $\eqf_\nu(\tau_H, r_H)\,\ell$
+carried in its column table (\texttt{chain::tail\_claim}). It is the
+twenty-fourth claim of the accumulation. What reaches the commitment is
+the point claim $\widetilde{x^{\mathrm{wit}}}(r) = \ell$, a claim row of
+the level's unpack matrix (\texttt{docs/global-circuit.md}).
+
+\paragraph{The packing.} A committed cell holds 128 bits
+(\texttt{docs/packing-field.md}), so the opening splits that point after
+its low seven coordinates: they become the slot weights, the rest the
+element point.
+
+\subsection{Variable order and early termination}\label{sec:order}
+
+\paragraph{Order.}
+The prover's cost lives in the $\nu$ instance rounds ($2^{\nu+12}$-sized
+sums, against $2^{12}$ for the whole tail), so $b_H$ is bound first. In
+an output or interior layer the dense rounds then bind $b_z$ (top bit
+first) and $b_y$ (top bit first); $b_x$ is never bound. The one
+load-bearing constraint is \emph{$b_x$ last}: folding any other variable
+commutes with the mod-$5$ shift, so while $b_x$ is unbound the views
+$w^{(1)}, w^{(2)}$ remain index-shifted reads of one folded array. This
+is a binding order only; where each challenge lands in a point vector is
+fixed by the LSB-first layout of \S\ref{sec:layout}
+(\texttt{layout::point\_from\_bound}).
+
+The $\chi$ layers bind the instance bits \emph{low bit first}: each
+$\chi$ table is stored with its instance index bit-reversed
+(\texttt{layout::chi\_position}) and folded top bit first, so the first
+$k$ rounds fold runs of $2^k$ consecutive instances. A run of pad
+instances, every one the same state, folds to that state under any
+challenges ($\sum_b \eqf_k(r, b) = 1$), and the prover skips it
+(\texttt{docs/sumcheck-kernels.md} \S7). The
+witness layer binds the instance block top bit first, then $z$, $y$ and
+$x$, each top bit first (\texttt{prover::witness\_round\_order}); the two
+orders meet at the last $\chi$ out-point.
+
+\paragraph{Early termination.}
+Every output and interior layer stops after $n - 3$ rounds, at the point
+$\sigma^\ast = (\sigma^\ast_H, \sigma^\ast_z, \sigma^\ast_y)$ with exactly
+the $x$ variables unbound, and the prover sends the five slices
+(\texttt{Slices}; the padded slices are identically zero). At boolean
+$b_x = c$ the partially evaluated views satisfy
+$\widetilde{w^{(j)}}(\sigma^\ast_H, \sigma^\ast_y, c, \sigma^\ast_z) = v_{(c+j) \bmod 5}$,
+so the $\chi$ wiring is the verifier's arithmetic on the slices
+(\eqref{eq:terminal}, \eqref{eq:mclaim}), and the layer's outgoing claim
+is \eqref{eq:outgoing}. The prover never materializes $w^{(1)}, w^{(2)}$.
+The witness layer has no shifted operands and runs to completion.
+
+\section{The accumulation}\label{sec:accum}
+
+The $23$ interior layers' claims and the witness tail's are $24$ claims
+about one matrix, $m$, at its own $(12, 12)$ cubes. The chain folds them
+into one (\texttt{chain::check\_m\_claims}, \texttt{morps\_core::fold};
+\texttt{docs/matrix-folding.md} \S7, \S3):
+
+\begin{itemize}
+\item The $24$ are \emph{clear} claims, at points made of the chain's
+own challenges. They are batched by the eq tensor at five squeezed
+coordinates $\mu$, $l_j = \eqf(\mu, j)$
+(\texttt{mle::tensor\_weights}), into one sum-recovery stream.
+\item A level's incoming claims on $m$ — its parent's, and a verified
+child's owed claims on the same object (\texttt{docs/recursion.md}
+\S4) — ride as \emph{committed} streams, one each, never batched: each
+round advances a committed claim by $(\alpha_i + \beta_{k,v})\,f_{k,i}$,
+its point coordinate $\beta$ a committed cell and the product its cross
+cell.
+\item The fold binds the column cube then the row cube, $12 + 12$
+rounds, two scalars a round for the clear batch (\texttt{FoldScalar}),
+one for each committed stream.
+\item At the landing $(\rho^{\mathrm{row}}, \rho^{\mathrm{col}})$ the clear
+batch's closing check is one relation,
+\[
+\Sigma \;+\; \sum_j l_j\, \eqf\bigl(\beta^{\mathrm{row}}_j, \rho^{\mathrm{row}}\bigr)\, \widetilde w_j(\rho^{\mathrm{col}})\; t \;=\; 0,
+\]
+each claim's column weight extended as its tensor outside its table's
+block, times the block's table at the landing, plus each extra column
+term at its scale; a committed stream's terminal is $\sigma_k + t = 0$.
+\item The terminal $t = \widetilde m(\rho^{\mathrm{row}}, \rho^{\mathrm{col}})$
+is a leaf output, \texttt{level.matrix\_mle} on \texttt{keccak.m}
+(\texttt{chain::map\_leaf}): neither sent nor absorbed. A native verifier
+evaluates it, the decider reads it from the matrix file, and a parent
+commits it as the child's claim. It is the one claim about $m$ that
+leaves the chain.
+\end{itemize}
+
+No verifier builds or folds a $4096$-cell weight; nothing about $m$ is
+on the wire.
+
+\section{Soundness and costs}\label{sec:costs}
+
+\paragraph{Soundness.}
+Per output or interior layer: $\nu$ eq-stripped rounds, each $2/|\K|$
+(the tracked polynomial is $q_k$, of degree at most $2$: \texttt{EqTail}
+carries $q_{k,1}, q_{k,2}$, \texttt{morps-iop/src/keccak/msg.rs}); nine dense
+rounds of degree $3$ (\texttt{DenseTail}), each $3/|\K|$; and the outgoing
+claim's $3/|\K|$ (\S\ref{sec:batch}). The witness layer: $n = \nu + 12$
+rounds of degree $2$ (\texttt{WitDenseTail}), its restated batch's
+$\ell/|\K|$ for $\ell = \lceil \log_2(n_{\mathrm{restated}} + 1) \rceil$,
+and $n/|\K|$ for each committed rider (one degree-$1$ step a round,
+\texttt{morps\_core::fold::rider\_step}). With $d = 24$,
+\[
+\varepsilon \;\le\; \frac{24\bigl(2\nu + 27 + 3\bigr) + 2(\nu + 12)}{|\K|} \;+\; \varepsilon_{\mathrm{restated}} \;+\; \varepsilon_{\mathrm{accum}} \;+\; \varepsilon_{\mathrm{PCS}},
+\]
+$\varepsilon_{\mathrm{restated}}$ the batch and the riders, negligible
+for $|\K| = 2^{128}$.
+
+\emph{Why a false claim cannot hide in a deferred terminal.} Take a layer
+whose incoming claim is false, and suppose no round of it is lucky, so
+its terminal relation is false when evaluated at the \emph{true} slices
+$v^{\mathrm{true}}_c = \widetilde{w_{i-1}}(\sigma^\ast_H, \sigma^\ast_y, c, \sigma^\ast_z)$.
+Either the prover sends the true slices: then the layer's terminal is
+false as sent, which at the output layer is the checked identity
+\eqref{eq:terminal} and at an interior layer is its claim about $m$
+\eqref{eq:mclaim}, false and caught by the accumulation except with
+$\varepsilon_{\mathrm{accum}}$. Or it sends other slices: then the
+claim about $m$ may well be true (the slices are the prover's to choose,
+and five free values can satisfy one relation), but the outgoing claim
+on $w_{i-1}$ is false except with probability $3/|\K|$ (machine-checked, outside this repository, only for the
+earlier Frobenius form, at $7/|\K|$),
+so the layer below starts from a false claim. By induction a false
+output claim reaches either a false claim about $m$, caught by the
+accumulation, or the witness layer with a false incoming claim; there,
+past its rounds, a true leaf $\ell$ makes the tail's claim about $m$
+false and a false $\ell$ is a false point claim on $x^{\mathrm{wit}}$,
+caught by the opening. The per-layer error above pays for the rounds and
+the outgoing claims along the way.
+
+\emph{The accumulation} (\S\ref{sec:accum}, \texttt{chain::m\_statement}
+and \texttt{morps\_core::fold::check}): the $24$ clear claims are batched
+by \texttt{mle::tensor\_weights}, weights
+$\eqf\bigl((\mu, \mu^2, \dots, \mu^{16}), j\bigr)$ over $\ell = 5$ index
+bits; the batched residues form a polynomial in $\mu$ of degree at most
+$2^5 - 1$ whose coefficients are a unitriangular (M\"obius) image of the
+$24$ residues, so a false claim survives with probability $31/|\K|$.
+The fold then runs $12 + 12$ rounds: the clear batch at degree $2$
+(two \texttt{FoldScalar}s a round, \texttt{round::sum\_round}), $2/|\K|$
+a round, and each of the $n_{\mathrm{in}}$ committed streams (the
+level's incoming claims on $m$, \S\ref{sec:accum}) at degree $1$
+(\texttt{rider\_step}: $\sigma' = \sigma + (\alpha + \beta)f$), $1/|\K|$ a
+round. Its terminals go to the leaf \texttt{level.matrix\_mle}, evaluated
+exactly, and the committed points' cells to the opening. So
+\[
+\varepsilon_{\mathrm{accum}} \;\le\; \frac{31 + 2 \cdot 24 + 24\, n_{\mathrm{in}}}{|\K|} .
+\]
+
+Every $w_i$ is boolean ($m$, $\chi$ and $\rc$ preserve
+$\F_2$-valuedness), so no internal range check is needed; booleanity is
+needed only of $x^{\mathrm{wit}}$, which the commitment holds as bits.
+
+\paragraph{Prover.}
+Per layer: one transpose pullback ($O(2^{12})$ additions), then the
+truncated sumcheck over $2^{\nu+12}$ points in the order of
+\S\ref{sec:order}. Binding $b_H$ first keeps the operand tables binary
+while the domain is large. The prover's kernels (the trit phase, the
+lookahead tail, the constant groups and the dense rounds) are
+\texttt{docs/sumcheck-kernels.md} \S7.
+
+\end{document}

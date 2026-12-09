@@ -1,0 +1,47 @@
+[package]
+name = "morps-core"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+[dependencies]
+morps-field = { path = "../morps-field" }
+morps-hash = { path = "../morps-hash" }
+# The CART format: `code`'s encoder is the `Ntt` builtin, named by its
+# file, and `expanded::CartStack` reads a stacked matrix from its file.
+morps-cart = { path = "../morps-cart" }
+rayon = "1.10"
+# `testing::meter`'s CPU time and peak RSS (`getrusage`), under `testing`.
+libc = { version = "0.2", optional = true }
+# `testing::meter`'s allocator, under `testing`.
+dlmalloc = { version = "0.2", features = ["global"], optional = true }
+
+[features]
+# The padded wiring's `Tz` and output evaluators and the compile step's
+# test helpers, for other crates' tests; `testing::meter`,
+# the measurement binaries' allocator and clocks; where a proof's
+# messages sit (`wire::Locator`) and a recording's phase marks
+# (`trace::with_marks`).
+testing = ["dep:libc", "dep:dlmalloc", "morps-field/testing"]
+
+[dev-dependencies]
+# The transcript's framing claims a byte string whose SHA3-256 is a
+# single-run transcript's first squeeze (docs/hash-function.md §4).
+# Checking that needs a one-shot SHA3 from outside this stack, the same
+# way `morps-hash` checks the fresh-sponge format.
+sha3 = { version = "0.10", features = ["asm"] }
+# The tests' deterministic generators (`morps_field::testing`).
+morps-field = { path = "../morps-field", features = ["testing"] }
+# The permutation counter (`morps_hash::perm_count`) `grind_bench` reads.
+morps-hash = { path = "../morps-hash", features = ["testing"] }
+
+# The integration tests are one binary, `tests/all.rs`, which declares each
+# file under `tests/` as a module: every test target links the crate and
+# all its dependencies, so one binary per file paid that link once a file.
+# A new test file is a new `mod` line in `tests/all.rs`, not a target here.
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

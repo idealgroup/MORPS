@@ -1,0 +1,25 @@
+[package]
+name = "morps-sumcheck"
+version = "0.1.0"
+edition = "2024"
+
+# The engines (docs/module-hierarchy.md): the sumcheck, fold, lincheck and
+# Hadamard engines, the matrices they read, and the accumulator's prover
+# side, over morps-core's handles.
+
+[dependencies]
+morps-core = { path = "../morps-core" }
+morps-field = { path = "../morps-field" }
+morps-hash = { path = "../morps-hash" }
+morps-cart = { path = "../morps-cart" }
+rayon = "1.10"
+
+[features]
+# The fold's and the lincheck's test helpers, for other crates' tests.
+testing = ["morps-core/testing"]
+
+[dev-dependencies]
+morps-core = { path = "../morps-core", features = ["testing"] }
+
+[lints]
+workspace = true
