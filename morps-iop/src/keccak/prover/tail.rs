@@ -1,7 +1,8 @@
 //! The instance-round tail of a χ layer, after the trit phase: the
 //! materialized table with its constant blocks stored once (`ChiTable`,
-//! classified by `Groups`), its quad folds and the fused chi lookahead
-//! grid (`chi_grid_quads`), the in-place half fold (`fold_half_slack`),
+//! classified by `Groups`), its cycle coordinates (`Cycles`), its quad
+//! folds and the lookahead grid on them (`cycle_grid`), the in-place half
+//! fold (`fold_half_slack`),
 //! the packed/expanded block plumbing (`pack_p`,
 //! `expand_packed_block`, `fill_ghosts`), and the dense phase's tables
 //! (`DenseCube`), which the witness layer's dense rounds share. The
@@ -35,118 +36,218 @@ pub(crate) struct Quad<'a> {
     pub(crate) m: [&'a [F128]; 4],
 }
 
-/// Fused chi-grid pass over the quads' real cells: the product grid
-/// sum_j wq(j) L(X,Y,j) R(X,Y,j) (the nine {0,1,inf}^2 cells, the (1,1)
-/// hole under sigma-recovery when `skip11`) and the linear corner sums
-/// sum_j wq(j) (w0 + w2)(corner, j) in one pass. The ghost/pad lanes
-/// x >= 5 are skipped (their weights are zero). The chi views wrap inside
-/// a block (VIEW1_OFF / VIEW2_OFF). The weight kron(eq_suf, P) is never
-/// materialized: every sum is linear in the weight, so a quad runs at
-/// weight P and its thirteen reduced sums are scaled by its eq weight
-/// once.
-#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
-pub(crate) fn chi_grid_quads(quads: &[Quad<'_>], p_packed: &[F128], skip11: bool) -> ([[F128; 3]; 3], [F128; 4]) {
-    use morps_field::neon;
-    use std::arch::aarch64::*;
-    debug_assert_eq!(p_packed.len(), LIVE_CELLS);
-    let corners = if skip11 { 3 } else { 4 };
-    let pw = p_packed.as_ptr() as *const u8;
-    unsafe {
-        let ld = |p: *const u8, i: usize| vld1q_u8(p.add(i * 16));
-        // The scaled sums, unreduced: each quad's reduced sum times its eq
-        // weight by schoolbook halves, one reduction a sum at the end
-        // (grid cells 0..9 row-major, then the linear corners).
-        let (mut ohi, mut olo) = ([vdupq_n_u8(0); 13], [vdupq_n_u8(0); 13]);
-        for quad in quads {
-            let mut ghi = [[vdupq_n_u8(0); 3]; 3];
-            let mut glo = [[vdupq_n_u8(0); 3]; 3];
-            let mut chi = [vdupq_n_u8(0); 4];
-            let mut clo = [vdupq_n_u8(0); 4];
-            let [p0, p1, p2, p3] = quad.m.map(|b| {
-                debug_assert_eq!(b.len(), LIVE_CELLS);
-                b.as_ptr() as *const u8
-            });
-            for y in 0..5usize {
-                for xw in 0..5usize {
-                    let base = y * 320 + xw * 64;
-                    let (d1, d2) = (VIEW1_OFF[xw], VIEW2_OFF[xw]);
-                    for z in 0..64usize {
-                        let j = base + z;
-                        let v1 = (j as isize + d1) as usize;
-                        let v2 = (j as isize + d2) as usize;
-                        let wq = ld(pw, j);
-                        let sc = |x: uint8x16_t| neon::mul(x, wq);
-                        // product operands: the two shifted views.
-                        let (l00, l01, l10, l11) = (sc(ld(p0, v1)), sc(ld(p1, v1)), sc(ld(p2, v1)), sc(ld(p3, v1)));
-                        let (r00, r01, r10, r11) = (ld(p0, v2), ld(p1, v2), ld(p2, v2), ld(p3, v2));
-                        let (l0i, l1i) = (veorq_u8(l00, l01), veorq_u8(l10, l11));
-                        let (r0i, r1i) = (veorq_u8(r00, r01), veorq_u8(r10, r11));
-                        let (li0, li1, lii) = (veorq_u8(l00, l10), veorq_u8(l01, l11), veorq_u8(l0i, l1i));
-                        let (ri0, ri1, rii) = (veorq_u8(r00, r10), veorq_u8(r01, r11), veorq_u8(r0i, r1i));
-                        let mac = |acc_h: &mut uint8x16_t, acc_l: &mut uint8x16_t, a: uint8x16_t, b: uint8x16_t| {
-                            let (h, l) = neon::schoolbook(a, b);
-                            *acc_h = veorq_u8(*acc_h, h);
-                            *acc_l = veorq_u8(*acc_l, l);
-                        };
-                        mac(&mut ghi[0][0], &mut glo[0][0], l00, r00);
-                        mac(&mut ghi[0][1], &mut glo[0][1], l01, r01);
-                        mac(&mut ghi[0][2], &mut glo[0][2], l0i, r0i);
-                        mac(&mut ghi[1][0], &mut glo[1][0], l10, r10);
-                        if !skip11 {
-                            mac(&mut ghi[1][1], &mut glo[1][1], l11, r11);
-                        }
-                        mac(&mut ghi[1][2], &mut glo[1][2], l1i, r1i);
-                        mac(&mut ghi[2][0], &mut glo[2][0], li0, ri0);
-                        mac(&mut ghi[2][1], &mut glo[2][1], li1, ri1);
-                        mac(&mut ghi[2][2], &mut glo[2][2], lii, rii);
-                        // linear corners: wq * (w0 + w2), w2 = the r view.
-                        let w0 = [ld(p0, j), ld(p1, j), ld(p2, j), ld(p3, j)];
-                        let rr = [r00, r01, r10, r11];
-                        for v in 0..corners {
-                            mac(&mut chi[v], &mut clo[v], wq, veorq_u8(w0[v], rr[v]));
-                        }
-                    }
-                }
+/// A χ layer's weights in cycle coordinates (docs/sumcheck-kernels.md §7.2):
+/// for each cycle `c = (y, z)`, the five cells `j = 320y + 64x + z` of one
+/// row of χ, the scales `β` that put the row's quadratic part
+/// `sum_x P_x a_{x+1} a_{x+2}` on unit edge weights, their inverses, the
+/// shifts of `(u, v, r, s)` that absorb its linear part but `μ t`, and the
+/// constant `ω` the shifts leave. A block in these coordinates holds
+/// `(û, v̂, r̂, ŝ, t)` in the cells of `(a_0, …, a_4)`, and its summand is
+/// `ûv̂ + r̂ŝ + t² + μt + ω`. A cycle with a zero weight has no unit
+/// scaling: it keeps its cells and its summand is the cells' own.
+pub(crate) struct Cycles {
+    /// A cycle's weights `P_x` when one is zero, else `None`.
+    raw: Vec<Option<[F128; 5]>>,
+    beta: Vec<[F128; 5]>,
+    beta_inv: Vec<[F128; 5]>,
+    shift: Vec<[F128; 4]>,
+    mu: Vec<F128>,
+    /// `sum ω` over each packed row's cycles.
+    omega: [F128; 5],
+}
+
+/// Cycles a packed block holds: five rows of 64.
+const CYCLES: usize = LIVE_CELLS / 5;
+
+/// Cycle `c`'s cell `x`.
+#[inline(always)]
+fn cell_of(c: usize, x: usize) -> usize {
+    (c / 64) * 320 + x * 64 + c % 64
+}
+
+impl Cycles {
+    /// The coordinates of the packed weights `p_packed`.
+    pub(crate) fn new(p_packed: &[F128]) -> Self {
+        assert_eq!(p_packed.len(), LIVE_CELLS);
+        let raw: Vec<Option<[F128; 5]>> = (0..CYCLES)
+            .map(|c| {
+                let p: [F128; 5] = std::array::from_fn(|x| p_packed[cell_of(c, x)]);
+                p.contains(&F128::ZERO).then_some(p)
+            })
+            .collect();
+        // Edge x+1 — x+2 weighs P_x: alpha_i = P_{i-1}.
+        let alpha: Vec<[F128; 5]> = (0..CYCLES).map(|c| std::array::from_fn(|i| p_packed[cell_of(c, (i + 4) % 5)])).collect();
+        let mut inv: Vec<F128> = alpha.iter().zip_eq(&raw).filter(|(_, r)| r.is_none()).flat_map(|(a, _)| *a).collect();
+        morps_field::kernels::invert_all(&mut inv).expect("the weights are nonzero");
+        let mut inv = inv.as_chunks::<5>().0.iter();
+        let (mut beta, mut beta_inv, mut shift, mut mu) =
+            (Vec::with_capacity(CYCLES), Vec::with_capacity(CYCLES), Vec::with_capacity(CYCLES), Vec::with_capacity(CYCLES));
+        let mut omega = [F128::ZERO; 5];
+        for (c, a) in alpha.iter().enumerate() {
+            if raw[c].is_some() {
+                beta.push([F128::ONE; 5]);
+                beta_inv.push([F128::ONE; 5]);
+                shift.push([F128::ZERO; 4]);
+                mu.push(F128::ZERO);
+                continue;
             }
-            let e = neon::to_vec(quad.e);
-            let mut scale = |i: usize, h: uint8x16_t, l: uint8x16_t| {
-                let (h, l) = neon::schoolbook(neon::reduce_vec(h, l), e);
-                ohi[i] = veorq_u8(ohi[i], h);
-                olo[i] = veorq_u8(olo[i], l);
-            };
-            for x in 0..3 {
-                for yy in 0..3 {
-                    scale(3 * x + yy, ghi[x][yy], glo[x][yy]);
-                }
+            let ai: [F128; 5] = *inv.next().expect("a cycle's inverses");
+            // beta_i beta_{i+1} = alpha_i around the cycle.
+            let mut b = [F128::ZERO; 5];
+            let mut bi = [F128::ZERO; 5];
+            b[0] = (a[0] * a[2] * a[4] * ai[1] * ai[3]).sqrt();
+            bi[0] = (a[1] * a[3] * ai[0] * ai[2] * ai[4]).sqrt();
+            for i in 0..4 {
+                b[i + 1] = a[i] * bi[i];
+                bi[i + 1] = b[i] * ai[i];
             }
-            for v in 0..corners {
-                scale(9 + v, chi[v], clo[v]);
+            debug_assert_eq!(b[4] * b[0], a[4], "the scales close the cycle");
+            // The linear part sum_x P_x (a_x + a_{x+2}) in the scaled
+            // variables: coefficient (P_i + P_{i-2}) / beta_i.
+            let l: [F128; 5] = std::array::from_fn(|i| (p_packed[cell_of(c, i)] + p_packed[cell_of(c, (i + 3) % 5)]) * bi[i]);
+            shift.push([l[0], l[1], l[1] + l[4], l[3]]);
+            mu.push(l[0] + l[1] + l[2] + l[3] + l[4]);
+            omega[c / 64] += l[0] * l[1] + l[3] * (l[1] + l[4]);
+            beta.push(b);
+            beta_inv.push(bi);
+        }
+        Self { raw, beta, beta_inv, shift, mu, omega }
+    }
+
+    /// Cycle `c`'s product terms at one point `v` of its five slots: into
+    /// `q`, and its `t` into `t` to be squared after the sum.
+    #[inline(always)]
+    fn products(&self, c: usize, v: &[F128; 5], q: &mut Acc256, t: &mut F128) {
+        match &self.raw[c] {
+            None => {
+                q.mac(v[0], v[1]);
+                q.mac(v[2], v[3]);
+                *t += v[4];
+            }
+            Some(p) => (0..5).for_each(|x| q.mac(p[x] * v[(x + 1) % 5], v[(x + 2) % 5])),
+        }
+    }
+
+    /// Cycle `c`'s linear terms at a corner `v`, but `ω`.
+    #[inline(always)]
+    fn linear(&self, c: usize, v: &[F128; 5], l: &mut Acc256) {
+        match &self.raw[c] {
+            None => l.mac(self.mu[c], v[4]),
+            Some(p) => (0..5).for_each(|x| l.mac(p[x], v[x] + v[(x + 2) % 5])),
+        }
+    }
+
+    /// A block's cells into the coordinates, in place.
+    pub(crate) fn encode(&self, block: &mut [F128]) {
+        debug_assert_eq!(block.len(), LIVE_CELLS);
+        for c in (0..CYCLES).filter(|&c| self.raw[c].is_none()) {
+            let (be, sh) = (&self.beta[c], &self.shift[c]);
+            let b: [F128; 5] = std::array::from_fn(|x| be[x] * block[cell_of(c, x)]);
+            let t = b[2];
+            let coords = [b[1] + b[4] + sh[0], b[0] + t + sh[1], b[3] + t + sh[2], t + b[4] + sh[3], t];
+            for (x, v) in coords.into_iter().enumerate() {
+                block[cell_of(c, x)] = v;
             }
         }
-        let red = |i: usize| neon::reduce(ohi[i], olo[i]);
-        let grid: [[F128; 3]; 3] = std::array::from_fn(|x| std::array::from_fn(|yy| red(3 * x + yy)));
-        let lc: [F128; 4] = std::array::from_fn(|v| red(9 + v));
-        (grid, lc)
+    }
+
+    /// A block's cells back from the coordinates.
+    pub(crate) fn decode(&self, block: &[F128]) -> Vec<F128> {
+        debug_assert_eq!(block.len(), LIVE_CELLS);
+        let mut out = block.to_vec();
+        for c in (0..CYCLES).filter(|&c| self.raw[c].is_none()) {
+            let (bi, sh) = (&self.beta_inv[c], &self.shift[c]);
+            let k: [F128; 5] = std::array::from_fn(|x| block[cell_of(c, x)]);
+            let t = k[4];
+            let b4 = k[3] + sh[3] + t;
+            let b = [k[1] + sh[1] + t, k[0] + sh[0] + b4, t, k[2] + sh[2] + t, b4];
+            for x in 0..5 {
+                out[cell_of(c, x)] = bi[x] * b[x];
+            }
+        }
+        out
+    }
+
+    /// The odd round's sums over the two blocks `lo`, `hi` (coordinates):
+    /// the summand at `X = 0, 1` and its `X²` coefficient.
+    pub(crate) fn line(&self, lo: &[F128], hi: &[F128]) -> [F128; 3] {
+        let (mut q, mut lin, mut ts) = ([Acc256::zero(); 3], [Acc256::zero(); 2], [F128::ZERO; 3]);
+        for c in 0..CYCLES {
+            let k = |m: &[F128], x: usize| m[cell_of(c, x)];
+            let at: [[F128; 5]; 2] = [std::array::from_fn(|x| k(lo, x)), std::array::from_fn(|x| k(hi, x))];
+            let top: [F128; 5] = std::array::from_fn(|x| at[0][x] + at[1][x]);
+            for (p, v) in [at[0], at[1], top].iter().enumerate() {
+                self.products(c, v, &mut q[p], &mut ts[p]);
+            }
+            for (p, v) in at.iter().enumerate() {
+                self.linear(c, v, &mut lin[p]);
+            }
+        }
+        let omega = self.omega.iter().fold(F128::ZERO, |s, &o| s + o);
+        let q = q.map(Acc256::reduce);
+        [q[0] + ts[0].square() + lin[0].reduce() + omega, q[1] + ts[1].square() + lin[1].reduce() + omega, q[2] + ts[2].square()]
     }
 }
 
-/// [`chi_grid_quads`] in portable scalar code: the reference the NEON
-/// version is checked against, and the implementation off aarch64.
-#[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "aes", not(test)),
-    allow(dead_code, reason = "the NEON kernel replaces it there; tests check against it")
-)]
-pub(crate) fn chi_grid_quads_scalar(quads: &[Quad<'_>], p_packed: &[F128], skip11: bool) -> ([[F128; 3]; 3], [F128; 4]) {
+/// The lookahead pass over quads of blocks in cycle coordinates
+/// ([`Cycles`]), over the packed rows `ys` (of `0..5`): each quad's nine
+/// `{0,1,inf}^2` cells of `sum_c (ûv̂ + r̂ŝ + t² + μt + ω)` at its corners and
+/// the `X²`/`Y²` coefficients at its ∞ cells, the (1,1) cell left zero when
+/// `skip11`, scaled by the quad's eq weight. Two products a cycle a cell,
+/// `t²` summed then squared, `μt` at the corners.
+pub(crate) fn cycle_grid(quads: &[Quad<'_>], cy: &Cycles, skip11: bool, ys: core::ops::Range<usize>) -> [[F128; 3]; 3] {
+    let corners = if skip11 { 3 } else { 4 };
+    let omega = cy.omega[ys.clone()].iter().fold(F128::ZERO, |s, &o| s + o);
+    let mut grid = [[F128::ZERO; 3]; 3];
+    for quad in quads {
+        let (mut q, mut ts, mut lin) = ([[Acc256::zero(); 3]; 3], [[F128::ZERO; 3]; 3], [Acc256::zero(); 4]);
+        for c in ys.start * 64..ys.end * 64 {
+            // The coordinates at the four corners (member k = 2x + y), then
+            // at the nine cells.
+            let m: [[F128; 5]; 4] = quad.m.map(|b| std::array::from_fn(|x| b[cell_of(c, x)]));
+            let row = |a: [F128; 5], b: [F128; 5]| [a, b, std::array::from_fn(|x| a[x] + b[x])];
+            let r0 = row(m[0], m[1]);
+            let r1 = row(m[2], m[3]);
+            let r2: [[F128; 5]; 3] = std::array::from_fn(|yy| std::array::from_fn(|x| r0[yy][x] + r1[yy][x]));
+            for (gx, r) in [r0, r1, r2].iter().enumerate() {
+                for (gy, v) in r.iter().enumerate() {
+                    if skip11 && gx == 1 && gy == 1 {
+                        continue;
+                    }
+                    cy.products(c, v, &mut q[gx][gy], &mut ts[gx][gy]);
+                }
+            }
+            for (k, l) in lin.iter_mut().enumerate().take(corners) {
+                cy.linear(c, &m[k], l);
+            }
+        }
+        let e = quad.e;
+        for gx in 0..3 {
+            for gy in 0..3 {
+                let mut v = q[gx][gy].reduce() + ts[gx][gy].square();
+                let k = 2 * gx + gy;
+                if gx < 2 && gy < 2 && k < corners {
+                    v += lin[k].reduce() + omega;
+                }
+                grid[gx][gy] += e * v;
+            }
+        }
+    }
+    grid
+}
+
+/// The lookahead grid in a layer's own coordinates, a cell at a time: the
+/// product grid `sum_j P_j L(X,Y,j) R(X,Y,j)` over the nine `{0,1,inf}^2`
+/// cells (the (1,1) hole when `skip11`) and the linear corner sums
+/// `sum_j P_j (w0 + w2)(corner, j)`, each quad's sums scaled by its eq
+/// weight. The reference [`cycle_grid`] is checked against.
+#[cfg(test)]
+fn chi_grid_quads_scalar(quads: &[Quad<'_>], p_packed: &[F128], skip11: bool) -> ([[F128; 3]; 3], [F128; 4]) {
     chi_grid_quads_rows(quads, p_packed, skip11, 0..5)
 }
 
-/// [`chi_grid_quads_scalar`] over the packed rows `ys` only (of `0..5`):
-/// the sums over the other rows are the rest of the grid, so a quad's
-/// rows can run as separate tasks ([`ChiTable::grid`] with few quads).
-#[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "aes", not(test)),
-    allow(dead_code, reason = "the NEON kernel replaces it there; tests check against it")
-)]
+/// [`chi_grid_quads_scalar`] over the packed rows `ys` only.
+#[cfg(test)]
 fn chi_grid_quads_rows(quads: &[Quad<'_>], p_packed: &[F128], skip11: bool, ys: core::ops::Range<usize>) -> ([[F128; 3]; 3], [F128; 4]) {
     let corners = if skip11 { 3 } else { 4 };
     let mut grid = [[F128::ZERO; 3]; 3];
@@ -197,14 +298,13 @@ fn chi_grid_quads_rows(quads: &[Quad<'_>], p_packed: &[F128], skip11: bool, ys: 
     (grid, lc)
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-pub(crate) use chi_grid_quads_scalar as chi_grid_quads;
-
 /// Per-x-word element offsets of the chi views in the ghost-free packed
 /// block (row stride 320 = 5 words): view1 = ((x+1)%5 - x)*64,
 /// view2 = ((x+2)%5 - x)*64, so every read stays inside the block.
-pub(crate) const VIEW1_OFF: [isize; 5] = [64, 64, 64, 64, -256];
-pub(crate) const VIEW2_OFF: [isize; 5] = [128, 128, 128, -192, -192];
+#[cfg(test)]
+const VIEW1_OFF: [isize; 5] = [64, 64, 64, 64, -256];
+#[cfg(test)]
+const VIEW2_OFF: [isize; 5] = [128, 128, 128, -192, -192];
 
 /// Gather the 4096-cell weight tensor's real cells into the packed
 /// 1600-cell layout (lane by lane, [`Lane::packed_cells`]).
@@ -740,25 +840,34 @@ impl ChiTable {
         unsafe { self.own.set_len(total) };
     }
 
-    /// Each template's lookahead terms: the grid's corner value and the linear
-    /// corners' value of a quad of four copies at eq weight one (its ∞ cells
-    /// are zero).
-    pub(crate) fn template_terms(&self, p_packed: &[F128]) -> Vec<(F128, F128)> {
+    /// Every own and template block into the layer's cycle coordinates
+    /// ([`Cycles::encode`]); the folds that follow are affine, so they act
+    /// on the coordinates as on the cells.
+    pub(crate) fn encode(&mut self, cy: &Cycles) {
+        // About 8 µs a block off a carry-less multiply.
+        let per = par_chunk(self.own.len() / LIVE_CELLS, 8_000);
+        self.own.par_chunks_mut(LIVE_CELLS).with_min_len(per).for_each(|b| cy.encode(b));
+        self.consts.chunks_mut(LIVE_CELLS).for_each(|b| cy.encode(b));
+    }
+
+    /// Each template's lookahead term: the summand of a quad of four copies
+    /// at eq weight one, the same at its four corners (its ∞ cells are
+    /// zero).
+    pub(crate) fn template_terms(&self, cy: &Cycles) -> Vec<F128> {
         (0..self.consts.len() / LIVE_CELLS)
             .map(|t| {
                 let d = self.block(Slot::Const(t as u32));
-                let (g, l) = chi_grid_quads(&[Quad { e: F128::ONE, m: [d; 4] }], p_packed, false);
+                let g = cycle_grid(&[Quad { e: F128::ONE, m: [d; 4] }], cy, false, 0..5);
                 debug_assert!(g[2].iter().chain(&[g[0][2], g[1][2]]).all(|&v| v == F128::ZERO), "a constant quad's ∞ cells");
-                (g[0][0], l[0])
+                g[0][0]
             })
             .collect()
     }
 
     /// One lookahead pass over the quads `(b, b + q, b + 2q, b + 3q)`: the
-    /// fused grid and linear corners ([`chi_grid_quads`]) at eq weights
-    /// `eq_suf[b]`, a constant quad read off `terms`
-    /// ([`template_terms`](Self::template_terms)).
-    pub(crate) fn grid(&self, eq_suf: &[F128], p_packed: &[F128], terms: &[(F128, F128)], skip11: bool) -> ([[F128; 3]; 3], [F128; 4]) {
+    /// grid of the summand ([`cycle_grid`]) at eq weights `eq_suf[b]`, a
+    /// constant quad read off `terms` ([`template_terms`](Self::template_terms)).
+    pub(crate) fn grid(&self, eq_suf: &[F128], cy: &Cycles, terms: &[F128], skip11: bool) -> [[F128; 3]; 3] {
         let nq = self.slots.len() / 4;
         let mut mass = vec![F128::ZERO; terms.len()];
         let mut quads = Vec::with_capacity(nq);
@@ -768,39 +877,29 @@ impl ChiTable {
                 QuadSlots::Mixed(m) => quads.push(Quad { e, m: m.map(|s| self.block(s)) }),
             }
         }
-        let zero = || ([[F128::ZERO; 3]; 3], [F128::ZERO; 4]);
-        // The last passes hold few quads; off a carry-less multiply a pass
-        // is long enough that each quad's five packed rows run as tasks of
-        // their own, rather than leave the pool idle. (The NEON pass is
-        // short enough that quads alone parallelize it.)
-        let few = !cfg!(all(target_arch = "aarch64", target_feature = "aes")) && quads.len() < 2 * rayon::current_num_threads();
-        let (mut grid, mut lc) = if few {
-            (0..5 * quads.len())
-                .into_par_iter()
-                .map(|t| chi_grid_quads_rows(&quads[t / 5..t / 5 + 1], p_packed, skip11, t % 5..t % 5 + 1))
-                .reduce(zero, add_grid)
+        let zero = || [[F128::ZERO; 3]; 3];
+        // The last passes hold few quads; each quad's five packed rows then
+        // run as tasks of their own, rather than leave the pool idle.
+        let mut grid = if quads.len() < 2 * rayon::current_num_threads() {
+            (0..5 * quads.len()).into_par_iter().map(|t| cycle_grid(&quads[t / 5..t / 5 + 1], cy, skip11, t % 5..t % 5 + 1)).reduce(zero, add_grid)
         } else {
             // About 16 µs a quad (the deployed proof's χ tail).
             let per = par_chunk(quads.len(), 16_000);
-            quads.par_chunks(per.max(1)).map(|c| chi_grid_quads(c, p_packed, skip11)).reduce(zero, add_grid)
+            quads.par_chunks(per.max(1)).map(|c| cycle_grid(c, cy, skip11, 0..5)).reduce(zero, add_grid)
         };
-        let corners = if skip11 { 3 } else { 4 };
-        for (m, &(g, l)) in mass.iter().zip_eq(terms) {
+        for (m, &g) in mass.iter().zip_eq(terms) {
             if *m == F128::ZERO {
                 continue;
             }
-            let (g, l) = (*m * g, *m * l);
+            let g = *m * g;
             grid[0][0] += g;
             grid[0][1] += g;
             grid[1][0] += g;
             if !skip11 {
                 grid[1][1] += g;
             }
-            for v in &mut lc[..corners] {
-                *v += l;
-            }
         }
-        (grid, lc)
+        grid
     }
 
     fn quad(&self, b: usize, nq: usize) -> QuadSlots {
@@ -962,42 +1061,66 @@ fn fold_quad_into(out: &mut [F128], m: [Member<'_>; 4], rx: F128, ry: F128) {
     }
 }
 
-fn add_grid((mut g, mut l): ([[F128; 3]; 3], [F128; 4]), (g2, l2): ([[F128; 3]; 3], [F128; 4])) -> ([[F128; 3]; 3], [F128; 4]) {
+fn add_grid(mut g: [[F128; 3]; 3], g2: [[F128; 3]; 3]) -> [[F128; 3]; 3] {
     for x in 0..3 {
         for y in 0..3 {
             g[x][y] += g2[x][y];
         }
     }
-    for v in 0..4 {
-        l[v] += l2[v];
-    }
-    (g, l)
+    g
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The lookahead grid the prover runs agrees with the portable scalar
-    /// reference, over three quads, with and without the (1,1) skip, and with
-    /// zero weight cells among the real ones.
+    /// The grid in cycle coordinates is the grid in the layer's own cells
+    /// with its linear corners added, over three quads, with and without
+    /// the (1,1) skip; the odd round's sums likewise; and decoding undoes
+    /// encoding.
     #[test]
-    fn chi_grid_neon_matches_scalar() {
+    fn cycle_grid_matches_cells() {
+        let p_packed = morps_core::testing::rand_point_hi_first(13, LIVE_CELLS);
+        cycle_grid_matches_cells_at(&p_packed);
+    }
+
+    /// The same with zero weights, as a layer whose claims read some lanes
+    /// has: rows `y ≥ 3` zero, and one cell of each cycle of row 0.
+    #[test]
+    fn cycle_grid_matches_cells_with_zero_weights() {
+        let mut p_packed = morps_core::testing::rand_point_hi_first(13, LIVE_CELLS);
+        p_packed[3 * 320..].fill(F128::ZERO);
+        p_packed[4 * 64..5 * 64].fill(F128::ZERO);
+        cycle_grid_matches_cells_at(&p_packed);
+    }
+
+    fn cycle_grid_matches_cells_at(p_packed: &[F128]) {
         let q = 3 * LIVE_CELLS;
         let folded = morps_core::testing::rand_point_hi_first(7, 4 * q);
         let eq_suf = morps_core::testing::rand_point_hi_first(11, q / LIVE_CELLS);
-        let mut p_packed = morps_core::testing::rand_point_hi_first(13, LIVE_CELLS);
-        for (i, p) in p_packed.iter_mut().enumerate() {
-            if i % 7 == 3 {
-                *p = F128::ZERO;
-            }
+        let cy = Cycles::new(p_packed);
+        let mut coded = folded.clone();
+        coded.chunks_mut(LIVE_CELLS).for_each(|b| cy.encode(b));
+        let block = |v: &'_ [F128], k: usize| v[k * LIVE_CELLS..(k + 1) * LIVE_CELLS].to_vec();
+        for k in 0..12 {
+            assert_eq!(cy.decode(&block(&coded, k)), block(&folded, k), "decode undoes encode");
         }
-        let block = |k: usize| &folded[k * LIVE_CELLS..(k + 1) * LIVE_CELLS];
-        let quads: Vec<Quad<'_>> = (0..3).map(|b| Quad { e: eq_suf[b], m: [0, 1, 2, 3].map(|k| block(b + 3 * k)) }).collect();
+        fn quads<'a>(v: &'a [F128], eq_suf: &[F128]) -> Vec<Quad<'a>> {
+            (0..3).map(|b| Quad { e: eq_suf[b], m: [0, 1, 2, 3].map(|k| &v[(b + 3 * k) * LIVE_CELLS..(b + 3 * k + 1) * LIVE_CELLS]) }).collect()
+        }
         for skip11 in [false, true] {
-            let want = chi_grid_quads_scalar(&quads, &p_packed, skip11);
-            assert_eq!(chi_grid_quads(&quads, &p_packed, skip11), want, "skip11={skip11}");
-            assert_ne!(want.0[0][0], F128::ZERO, "a nontrivial grid");
+            let (mut want, lc) = chi_grid_quads_scalar(&quads(&folded, &eq_suf), p_packed, skip11);
+            want[0][0] += lc[0];
+            want[0][1] += lc[1];
+            want[1][0] += lc[2];
+            want[1][1] += lc[3];
+            assert_eq!(cycle_grid(&quads(&coded, &eq_suf), &cy, skip11, 0..5), want, "skip11={skip11}");
+            assert_ne!(want[0][0], F128::ZERO, "a nontrivial grid");
         }
+        // The odd round: the summand at X = 0, 1 and its X² coefficient.
+        let (lo, hi) = (&folded[..LIVE_CELLS], &folded[LIVE_CELLS..2 * LIVE_CELLS]);
+        let (g, lc) = chi_grid_quads_scalar(&[Quad { e: F128::ONE, m: [lo, lo, hi, hi] }], p_packed, false);
+        let line = cy.line(&coded[..LIVE_CELLS], &coded[LIVE_CELLS..2 * LIVE_CELLS]);
+        assert_eq!(line, [g[0][0] + lc[0], g[1][0] + lc[2], g[2][0]]);
     }
 }

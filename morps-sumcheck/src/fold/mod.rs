@@ -79,7 +79,7 @@ use std::collections::BTreeMap;
 
 #[cfg(debug_assertions)]
 use crate::matrix::table::low_dot;
-use crate::matrix::table::{Zeroizer, sparse_scalars, zeroized_scalar};
+use crate::matrix::table::{Zeroizer, merge_halves, zeroized_scalar};
 use crate::matrix::{ClosedMle, FoldMatrixProver, FoldTable, LiveTable, PowerFrame, PowerTable, RiderEval, cube_point, frobenius_encode};
 use morps_core::F128;
 use morps_core::channel::{Count, Prover, Shape, Sink, Tag, Verifier, message};
@@ -111,8 +111,8 @@ pub use claim::public_claims;
 pub use claim::{ZNumbering, col_weight, committed_claims, lift_claim, z_vector};
 use prove::RoundsProver;
 pub use rider::{
-    Rider, RiderIn, RiderPair, coords_from_host_order, in_host_order, paired_heads, paired_landings, read_rider_scalars, ride, ride_check, ride_check_paired,
-    ride_paired, rider_step, send_paired, send_rider_scalars, step_paired, units,
+    Challenge, Rider, RiderIn, RiderPair, coords_from_host_order, in_host_order, paired_heads, paired_landings, read_rider_scalars, ride, ride_check,
+    ride_check_paired, ride_paired, rider_step, send_paired, send_rider_scalars, step_paired, units,
 };
 pub use schedule::{CheckJob, FoldJob, Schedule, StreamGroup, check_grouped, check_scheduled, prove_grouped, prove_scheduled, round_blocks};
 use schedule::{run_checks, shape};

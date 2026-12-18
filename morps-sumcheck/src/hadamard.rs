@@ -68,9 +68,9 @@ pub fn prefix_eq<V: Arith>(tau: &[V], r: &[V], n: u64) -> V {
 /// first part of `μ`. The rows below `n_c` have every bit from
 /// `L = ⌈lg n_c⌉` up clear, so their table is the low `L` coordinates'
 /// scaled by the rest's `Π (1 + τ_k)`: `2^L` products, not `2^ν`.
-pub fn prefix_eq_table(tau: &[F128], n_c: usize, len: usize) -> Vec<F128> {
+pub fn prefix_eq_table(tau: &[F128], n_c: usize, len: usize, scale: F128) -> Vec<F128> {
     let l = morps_core::mle::log2_ceil(n_c).min(tau.len());
-    let mut t = morps_field::eq_table_scaled(&tau[..l], morps_core::mle::eq_at(&tau[l..], 0));
+    let mut t = morps_field::eq_table_scaled(&tau[..l], scale * morps_core::mle::eq_at(&tau[l..], 0));
     t.truncate(n_c);
     t.resize(len, F128::ZERO);
     t
@@ -650,7 +650,7 @@ mod tests {
         let mut rng = SplitMix(seed ^ 0xABCD);
         let (tau, tau_tie) = (rng.point(sys.nu), rng.point(1));
         let et = eq_table(&tau_tie);
-        let mut mu = prefix_eq_table(&tau, sys.n_c, 1 << sys.nu);
+        let mut mu = prefix_eq_table(&tau, sys.n_c, 1 << sys.nu, F128::ONE);
         for (t, tie) in sys.ties.iter().enumerate() {
             for &(j, k) in tie {
                 mu[j] += et[t] * k;
@@ -691,7 +691,7 @@ mod tests {
         let n = 1usize << sys.nu;
         let mut rng = SplitMix(0x52);
         let tau = rng.point(sys.nu);
-        let mu = prefix_eq_table(&tau, sys.n_c, 1 << sys.nu);
+        let mu = prefix_eq_table(&tau, sys.n_c, 1 << sys.nu, F128::ONE);
         // The rider: a zeroizer on coordinates 0..3, the indicator of 1 on
         // coordinate 3 and of 0 on coordinate 4 (rows 8..16).
         let beta = rng.point(3);
@@ -743,7 +743,7 @@ mod tests {
         let tau_tie = rng.point(1);
         let et = eq_table(&tau_tie);
         let ec = eq_table(tau_c);
-        let mut mu1 = prefix_eq_table(tau_j, n_c, 1 << nu);
+        let mut mu1 = prefix_eq_table(tau_j, n_c, 1 << nu, F128::ONE);
         // One system: the ties are the first child's.
         for (t, tie) in syss[0].ties.iter().enumerate() {
             for &(j, kk) in tie {

@@ -471,8 +471,8 @@ fn folded_riders_send_the_closed_riders_scalars() {
             let (fa, fb) = (a.scalar(), b.scalar());
             assert_eq!(fa, fb, "round {round}'s scalar");
             let alpha = s.f128();
-            a.bind(alpha, fa);
-            b.bind(alpha, fb);
+            a.bind(&morps_sumcheck::fold::Challenge::new(alpha), fa);
+            b.bind(&morps_sumcheck::fold::Challenge::new(alpha), fb);
             assert_eq!(a.value(), b.value(), "round {round}'s running value");
         }
     };
@@ -540,8 +540,8 @@ fn a_raw_part_rides_as_its_closed_form() {
             let (fa, fb) = (a.scalar(), b.scalar());
             assert_eq!(fa, fb, "round {round}'s scalar");
             let alpha = s.f128();
-            a.bind(alpha, fa);
-            b.bind(alpha, fb);
+            a.bind(&morps_sumcheck::fold::Challenge::new(alpha), fa);
+            b.bind(&morps_sumcheck::fold::Challenge::new(alpha), fb);
             assert_eq!(a.value(), b.value(), "round {round}'s running value");
         }
     };
@@ -700,8 +700,8 @@ fn the_one_pass_views_faces_are_the_walks() {
                 let (fa, fb) = (a.scalar(), b.scalar());
                 assert_eq!(fa, fb, "round {round}'s scalar");
                 let alpha = s.f128();
-                a.bind(alpha, fa);
-                b.bind(alpha, fb);
+                a.bind(&morps_sumcheck::fold::Challenge::new(alpha), fa);
+                b.bind(&morps_sumcheck::fold::Challenge::new(alpha), fb);
             }
             assert_eq!(a.value(), b.value());
         }

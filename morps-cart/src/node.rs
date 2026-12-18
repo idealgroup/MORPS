@@ -561,7 +561,7 @@ impl<'a> Node<'a> {
                 out
             }
             Kind::Relabel { perm, body, offset, width, .. } => body.apply_transpose(&apply_on_bits(w, *offset, *width, |x| perm.apply_transpose(x))),
-            Kind::Frob(child, _) => spread_powers(&child.apply_transpose(w)),
+            Kind::Frob(child, _) => crate::builtin::spread_powers(&child.apply_transpose(w)),
             Kind::Affine(n) => {
                 let mut out = vec![F128::ZERO; 1usize << self.c];
                 for (row, col) in n.map.entries() {
@@ -1028,27 +1028,6 @@ impl<'a> Node<'a> {
             .zip_eq(&cells)
             .fold(F128::ZERO, |acc, (ks, &ec)| acc + ec * ks.iter().zip_eq(&powers).fold(F128::ZERO, |a, (&m, &p)| a + m * p))
     }
-}
-
-/// `(I ⊗ Φᵀ)·y`: a vector over `(k, c)` spread to `(u, c)`, skipping zero
-/// powers.
-fn spread_powers(y: &[F128]) -> Vec<F128> {
-    let t = crate::builtin::phi();
-    let mut out = vec![F128::ZERO; y.len()];
-    for (cell, ys) in y.as_chunks::<128>().0.iter().enumerate() {
-        if ys.iter().all(|&v| v == F128::ZERO) {
-            continue;
-        }
-        let dst = &mut out[cell * 128..(cell + 1) * 128];
-        for (k, &v) in ys.iter().enumerate() {
-            if v != F128::ZERO {
-                for (o, &m) in dst.iter_mut().zip_eq(&t[k * 128..(k + 1) * 128]) {
-                    *o += v * m;
-                }
-            }
-        }
-    }
-    out
 }
 
 /// One amount: the constant's, or the table's at the other blocks' index.

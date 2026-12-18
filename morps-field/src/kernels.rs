@@ -156,3 +156,22 @@ pub fn eq_double(a: F128, lo: &mut [F128], hi: &mut [F128]) {
         *l += high;
     });
 }
+
+/// Every element of `v` inverted in place, by prefix products: one
+/// inversion and three products an element. `None`, and `v` untouched,
+/// when an element is zero.
+pub fn invert_all(v: &mut [F128]) -> Option<()> {
+    let mut prefix = Vec::with_capacity(v.len());
+    let mut acc = F128::ONE;
+    for &x in v.iter() {
+        prefix.push(acc);
+        acc *= x;
+    }
+    let mut inv = acc.invert()?;
+    for k in (0..v.len()).rev() {
+        let xk = inv * prefix[k];
+        inv *= v[k];
+        v[k] = xk;
+    }
+    Some(())
+}

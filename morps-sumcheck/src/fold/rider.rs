@@ -55,15 +55,15 @@ enum RiderBody {
     /// The extension as a closure over the rider's own variable order,
     /// LSB-first, beside the challenges bound so far in binding order.
     Closed { eval: RiderEval, alphas: Vec<F128> },
-    /// The table's nonzeros, folded a variable a round, beside `eq(β, ·)`
-    /// held in two halves ([`Rider::sparse`]).
-    Sparse { table: FoldTable, z: Zeroizer },
+    /// The table's nonzeros, held weighted by the rider's point and folded
+    /// a variable a round ([`Rider::sparse`], [`Weighted`]).
+    Sparse(Weighted),
     /// A bit form's column half while its cell variables bind, the bits low
     /// ([`PowerFrame::BitsLow`]): `a(c) = Σ_k (Φ·eq(β_bits))[k]·W(k, c)`
     /// folded over the cells. When the cells are bound, `W` (shared) is read
     /// once more at their point (`alphas`) and the body becomes
     /// [`RiderBody::Dense`] over the bits.
-    PowerLow { a: FoldTable, z: Zeroizer, entries: std::sync::Arc<Vec<(u64, F128)>>, raw: std::sync::Arc<Vec<(u64, F128)>>, alphas: Vec<F128> },
+    PowerLow { a: Weighted, entries: std::sync::Arc<Vec<(u64, F128)>>, raw: std::sync::Arc<Vec<(u64, F128)>>, alphas: Vec<F128> },
     /// A bit form's column half while its bit variables bind, the bits high
     /// ([`PowerFrame::BitsHigh`]): `Φ` folded over the bound bits (`phi`, `len`
     /// entries a power, borrowed from [`frobenius_encode`] until the first bit
@@ -194,8 +194,7 @@ impl Rider {
             entries.windows(2).all(|w| w[0].0 < w[1].0) && entries.iter().all(|e| e.0 >> n == 0 && !e.1.is_zero()),
             "a presorted rider's entries are nonzero, sorted, each once, inside the cube"
         );
-        let z = Zeroizer::split(&beta);
-        Self::start(RiderBody::Sparse { table: FoldTable::Sparse { log_len: n, entries }, z }, beta, sigma)
+        Self::start(RiderBody::Sparse(Weighted::new(entries, &beta)), beta, sigma)
     }
 
     /// A bit form's column half over its power form ([`PowerTable`]): `beta`
@@ -225,8 +224,7 @@ impl Rider {
                 }
                 crate::matrix::sum_runs(raw, &mut a);
                 a.retain(|e| !e.1.is_zero());
-                let a = FoldTable::Sparse { log_len: m, entries: a };
-                let body = RiderBody::PowerLow { a, z: Zeroizer::split(&beta[LOG_PACKING..]), entries: table.entries, raw: raw_entries, alphas: Vec::new() };
+                let body = RiderBody::PowerLow { a: Weighted::new(a, &beta[LOG_PACKING..]), entries: table.entries, raw: raw_entries, alphas: Vec::new() };
                 return Self::start(if m == 0 { Self::power_low_done(body, &beta) } else { body }, beta, sigma);
             }
             PowerFrame::BitsHigh => {
@@ -261,7 +259,7 @@ impl Rider {
                 start[u] += 1;
             }
             debug_assert!(at.windows(2).all(|w| w[0].0 < w[1].0), "a bit form's raw entries, sorted and each once");
-            RiderBody::Both(Box::new(body), Box::new(RiderBody::Sparse { table: FoldTable::sparse(n, at), z: Zeroizer::split(&beta) }))
+            RiderBody::Both(Box::new(body), Box::new(RiderBody::Sparse(Weighted::new(at, &beta))))
         };
         Self::start(body, beta, sigma)
     }
@@ -274,17 +272,11 @@ impl Rider {
         // The cells bind top first: the point, LSB-first, is `alphas`
         // reversed.
         let point: Vec<F128> = alphas.iter().rev().copied().collect();
-        let wf = cell_contraction(&entries, &point);
-        let phi = frobenius_encode();
+        let wf: [F128; PACKING] = cell_contraction(&entries, &point).try_into().expect("a cell's powers");
         // The raw entries are over the bits already.
         let mut table = cell_contraction(&raw, &point);
-        for (k, &v) in wf.iter().enumerate() {
-            if v.is_zero() {
-                continue;
-            }
-            for (u, t) in table.iter_mut().enumerate() {
-                *t += v * phi.entries[(k << LOG_PACKING) | u];
-            }
+        for (t, w) in table.iter_mut().zip_eq(morps_cart::builtin::phi_combine(&wf)) {
+            *t += w;
         }
         RiderBody::Dense(StrippedStream::new(table, &beta[..LOG_PACKING]))
     }
@@ -343,11 +335,7 @@ impl Rider {
     /// A sparse-like body's `(u, f)`: the round's two sums.
     fn part_scalars(body: &mut RiderBody) -> (F128, F128) {
         match body {
-            RiderBody::PowerLow { a: table, z, .. } | RiderBody::Sparse { table, z } => {
-                z.sum_top();
-                let FoldTable::Sparse { log_len, entries } = &*table else { unreachable!("a sparse rider's table") };
-                sparse_scalars(entries, 1u64 << (*log_len - 1), z)
-            }
+            RiderBody::PowerLow { a: w, .. } | RiderBody::Sparse(w) => w.scalars(),
             RiderBody::PowerHigh { omega, phi, len, z, .. } => {
                 z.sum_top();
                 let h = *len / 2;
@@ -375,9 +363,10 @@ impl Rider {
 
     /// Bind a sparse-like body's top variable; a power-high body whose bits
     /// are bound becomes sparse over the cells (`beta` the rider's zeroizers).
-    fn bind_part(body: &mut RiderBody, alpha: F128, beta: &[F128]) {
+    fn bind_part(body: &mut RiderBody, c: &Challenge, beta: &[F128]) {
+        let alpha = c.alpha;
         match body {
-            RiderBody::Sparse { table, .. } => table.fold_top(alpha),
+            RiderBody::Sparse(w) => w.fold(c),
             RiderBody::PowerHigh { entries, phi, len, .. } => {
                 let h = *len / 2;
                 *phi = std::borrow::Cow::Owned(morps_core::mle::fold_rows(phi, *len, alpha));
@@ -387,34 +376,35 @@ impl Rider {
                     // against `Φ` at their point.
                     let m = beta.len() - LOG_PACKING;
                     let cells = entries.iter().map(|&(x, v)| (x >> LOG_PACKING, v * phi[(x as usize) & (PACKING - 1)])).collect();
-                    let table = FoldTable::sparse(m, cells);
-                    *body = RiderBody::Sparse { table, z: Zeroizer::split(&beta[..m]) };
+                    let FoldTable::Sparse { entries, .. } = FoldTable::sparse(m, cells) else { unreachable!("a sparse table") };
+                    *body = RiderBody::Sparse(Weighted::new(entries, &beta[..m]));
                 }
             }
             RiderBody::Both(a, b) => {
-                Self::bind_part(a, alpha, beta);
-                Self::bind_part(b, alpha, beta);
+                Self::bind_part(a, c, beta);
+                Self::bind_part(b, c, beta);
             }
             _ => unreachable!("a body with no part binding"),
         }
     }
 
     /// Bind the round's variable to the host's challenge.
-    pub fn bind(&mut self, alpha: F128, f: F128) {
+    pub fn bind(&mut self, c: &Challenge, f: F128) {
+        let alpha = c.alpha;
         let cur = self.beta.len() - 1 - self.round;
         self.sigma = rider_step(&self.sigma, &alpha, &self.beta[cur], &f);
         match &mut self.body {
             RiderBody::Dense(stream) => stream.bind(alpha),
             RiderBody::Closed { alphas, .. } => alphas.push(alpha),
             RiderBody::PowerLow { a, alphas, .. } => {
-                a.fold_top(alpha);
+                a.fold(c);
                 alphas.push(alpha);
-                if a.len() == 1 {
+                if a.log_len == 0 {
                     let body = std::mem::replace(&mut self.body, RiderBody::Closed { eval: Box::new(|_| F128::ZERO), alphas: Vec::new() });
                     self.body = Self::power_low_done(body, &self.beta);
                 }
             }
-            part => Self::bind_part(part, alpha, &self.beta),
+            part => Self::bind_part(part, c, &self.beta),
         }
         self.round += 1;
     }
@@ -423,6 +413,131 @@ impl Rider {
     /// host's point.
     pub fn value(&self) -> F128 {
         self.sigma
+    }
+}
+
+/// A host round's challenge `α` as its riders bind it, with `1/(1 + α)`
+/// inverted at most once a round, by the first weighted rider that folds
+/// (docs/weighted-riders.md §3); `None` at `α = 1`.
+pub struct Challenge {
+    alpha: F128,
+    inv: std::sync::OnceLock<Option<F128>>,
+}
+
+impl Challenge {
+    /// The round's challenge, nothing inverted yet.
+    pub fn new(alpha: F128) -> Self {
+        Self { alpha, inv: std::sync::OnceLock::new() }
+    }
+
+    /// `α`.
+    pub fn alpha(&self) -> F128 {
+        self.alpha
+    }
+
+    /// `1/(1 + α)`, `None` at `α = 1`.
+    fn one_plus_inv(&self) -> Option<F128> {
+        *self.inv.get_or_init(|| (F128::ONE + self.alpha).invert())
+    }
+}
+
+/// Where a coordinate of a rider's point is `0` or `1`, [`Weighted`]
+/// weights at this public element instead (docs/weighted-riders.md §3).
+const OFF_CUBE: F128 = F128::new(2, 0);
+
+/// A sparse table held weighted by its point `β` (docs/weighted-riders.md
+/// §3): the entries of `W̃ = T·eq(β′, ·)/scale`, `β′` the point with its
+/// coordinates in `{0, 1}` moved to [`OFF_CUBE`], whose indicator is a mask
+/// on the index. A round's scalar is sums over the entries and three
+/// products; a fold is one product by a constant an entry with a high half.
+struct Weighted {
+    log_len: usize,
+    entries: Vec<(u64, F128)>,
+    scale: F128,
+    coords: Vec<Coord>,
+    /// The coordinates of `β` in `{0, 1}`, and `β`'s bits there.
+    mask: u64,
+    bits: u64,
+}
+
+/// A [`Weighted`] table's coordinate `i`: `β′_i`, `[1/(1 + β′_i), 1/β′_i]`,
+/// and the product of `1/eq(β′_j, β_j)` over the coordinates `j < i` in
+/// `{0, 1}`, the factor the mask fixes.
+struct Coord {
+    point: F128,
+    inv: [F128; 2],
+    fixed: F128,
+}
+
+impl Weighted {
+    /// Sorted nonzero `entries` over `2^{β.len()}` indices, weighted: two
+    /// products an entry, and one batch inversion.
+    fn new(entries: Vec<(u64, F128)>, beta: &[F128]) -> Self {
+        let on_cube = |b: F128| b.is_zero() || b == F128::ONE;
+        let point: Vec<F128> = beta.iter().map(|&b| if on_cube(b) { OFF_CUBE } else { b }).collect();
+        let (mut mask, mut bits) = (0u64, 0u64);
+        for (i, &b) in beta.iter().enumerate().filter(|(_, b)| on_cube(**b)) {
+            mask |= 1 << i;
+            bits |= u64::from(b == F128::ONE) << i;
+        }
+        let eq = morps_field::split_eq::SplitEq::new(&point);
+        let entries = entries.into_iter().map(|(x, v)| (x, v * eq.at(x as usize))).collect();
+        let mut flat: Vec<F128> = point.iter().flat_map(|&b| [F128::ONE + b, b]).collect();
+        morps_field::kernels::invert_all(&mut flat).expect("a point off the cube has no zero factor");
+        let mut fixed = F128::ONE;
+        let coords = point
+            .iter()
+            .zip_eq(flat.as_chunks::<2>().0)
+            .enumerate()
+            .map(|(i, (&point, &inv))| {
+                let c = Coord { point, inv, fixed };
+                if (mask >> i) & 1 == 1 {
+                    fixed *= inv[((bits >> i) & 1) as usize];
+                }
+                c
+            })
+            .collect();
+        Self { log_len: beta.len(), entries, scale: F128::ONE, coords, mask, bits }
+    }
+
+    /// The round's `(u, f)`: the low half's share of the running value and
+    /// the scalar, both today's (docs/weighted-riders.md §3).
+    fn scalars(&self) -> (F128, F128) {
+        let c = self.log_len - 1;
+        let h = 1u64 << c;
+        let (m, p) = (self.mask & (h - 1), self.bits & (h - 1));
+        let split = self.entries.partition_point(|e| e.0 < h);
+        let sum = |es: &[(u64, F128)]| es.iter().filter(|e| e.0 & m == p).fold(F128::ZERO, |a, e| a + e.1);
+        let Coord { inv: [i0, i1], fixed, .. } = self.coords[c];
+        let s = self.scale * fixed;
+        let u = s * i0 * sum(&self.entries[..split]);
+        (u, u + s * i1 * sum(&self.entries[split..]))
+    }
+
+    /// Bind the top variable at `alpha`: `W̃′ = W̃_0 + κ·W̃_1`, the factor
+    /// into `scale`; at `alpha = 1` the high half alone.
+    fn fold(&mut self, ch: &Challenge) {
+        let alpha = ch.alpha;
+        let c = self.log_len - 1;
+        let h = 1u64 << c;
+        let Coord { point, inv: [i0, i1], .. } = self.coords[c];
+        self.entries = match ch.one_plus_inv() {
+            Some(a1) => {
+                let kappa = alpha * (F128::ONE + point) * i1 * a1;
+                self.scale *= (F128::ONE + alpha) * i0;
+                morps_field::by_constant!(kappa, self.entries.len(), |mul| merge_halves(&self.entries, h, |lo, hi| if hi.is_zero() {
+                    lo
+                } else {
+                    lo + mul(hi)
+                }))
+            }
+            None => {
+                self.scale *= i1;
+                let split = self.entries.partition_point(|e| e.0 < h);
+                self.entries[split..].iter().map(|&(x, v)| (x - h, v)).collect()
+            }
+        };
+        self.log_len -= 1;
     }
 }
 
@@ -547,11 +662,11 @@ pub fn read_rider_scalars<D: Domain>(v: &mut Verifier<D>, n: usize) -> Result<Ve
 /// bound with it. Returns the challenge.
 pub fn ride<S: Sinks>(riders: &mut [Rider], ch: &mut Prover<S>) -> F128 {
     let fs = send_rider_scalars(riders, ch);
-    let alpha = ch.challenge();
+    let alpha = Challenge::new(ch.challenge());
     for (rd, &f) in riders.iter_mut().zip_eq(&fs) {
-        rd.bind(alpha, f);
+        rd.bind(&alpha, f);
     }
-    alpha
+    alpha.alpha
 }
 
 /// One host round's riders, verifier side ([`ride`]'s mirror): read their
@@ -617,11 +732,11 @@ pub fn units(n: usize, pairs: &[RiderPair]) -> Vec<(usize, Option<&RiderPair>)> 
 pub fn ride_paired<S: Sinks>(riders: &mut [Rider], pairs: &[RiderPair], w: F128, ch: &mut Prover<S>) -> F128 {
     let fs: Vec<F128> = riders.iter_mut().map(|r| r.scalar()).collect();
     send_paired(&fs, pairs, w, ch);
-    let alpha = ch.challenge();
+    let alpha = Challenge::new(ch.challenge());
     for (rd, &f) in riders.iter_mut().zip_eq(&fs) {
-        rd.bind(alpha, f);
+        rd.bind(&alpha, f);
     }
-    alpha
+    alpha.alpha
 }
 
 /// One round's scalars under `pairs`, prover side, as their own phase of

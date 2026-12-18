@@ -779,9 +779,39 @@ fn a_closed_rider_sends_the_dense_rider_s_scalars() {
         let (a, b) = (dense.scalar(), closed.scalar());
         assert_eq!(a, b, "round {i}: the closed rider sent a different scalar");
         let alpha = s.f128();
-        dense.bind(alpha, a);
-        closed.bind(alpha, b);
+        dense.bind(&Challenge::new(alpha), a);
+        closed.bind(&Challenge::new(alpha), b);
         assert_eq!(dense.value(), closed.value(), "round {i}: the running values parted");
+    }
+}
+
+/// A sparse rider is a dense rider (docs/weighted-riders.md §3): the same
+/// scalars and running value, round for round, at points with and without
+/// coordinates in `{0, 1}`, over a sparse table, with a challenge of one;
+/// and at a false claim's offset.
+#[test]
+fn a_sparse_rider_sends_the_dense_rider_s_scalars() {
+    let mut s = SplitMix(0x5BA45E);
+    let n = 6;
+    let order: Vec<usize> = (0..n).rev().collect();
+    for case in 0..6 {
+        let table: Vec<F128> = (0..1usize << n).map(|i| if (i * 7 + case) % 3 == 0 { s.f128() } else { F128::ZERO }).collect();
+        let mut beta = s.point(n);
+        for i in (0..n).filter(|i| (case >> (i % 3)) & 1 == 1) {
+            beta[i] = if i % 2 == 0 { F128::ZERO } else { F128::ONE };
+        }
+        let sigma = morps_core::mle::eval_mle(&table, &beta) + if case == 5 { F128::ONE } else { F128::ZERO };
+        let entries: Vec<(u64, F128)> = table.iter().enumerate().filter(|e| !e.1.is_zero()).map(|(i, &v)| (i as u64, v)).collect();
+        let mut dense = Rider::new(table.clone(), beta.clone(), sigma);
+        let mut sparse = Rider::sparse(entries, &order, beta, sigma);
+        for i in 0..n {
+            let (a, b) = (dense.scalar(), sparse.scalar());
+            assert_eq!(a, b, "case {case}, round {i}: the sparse rider sent a different scalar");
+            let alpha = if i == 2 { F128::ONE } else { s.f128() };
+            dense.bind(&Challenge::new(alpha), a);
+            sparse.bind(&Challenge::new(alpha), b);
+            assert_eq!(dense.value(), sparse.value(), "case {case}, round {i}: the running values parted");
+        }
     }
 }
 

@@ -208,9 +208,9 @@ impl Schedule {
                 let f = live.iter().fold(F128::ZERO, |a, &(j, k, w)| a + w * runs[j].as_ref().expect("a live fold has started").scalar(k));
                 sink.message(FoldScalar::new([f]));
             }
-            let alpha = sink.challenge();
+            let alpha = Challenge::new(sink.challenge());
             for j in (0..jobs.len()).filter(|&j| self.live(j, t)) {
-                runs[j].as_mut().expect("a live fold has started").bind(alpha);
+                runs[j].as_mut().expect("a live fold has started").bind(&alpha);
                 if t + 1 == self.start(j) + self.folds[j].rounds {
                     outs[j] = Some(land(runs[j].take().expect("a live fold has started")));
                 }

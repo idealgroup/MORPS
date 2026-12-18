@@ -89,47 +89,9 @@ impl FoldTable {
         match self {
             FoldTable::Dense(t) => fold_top_par(t, alpha),
             FoldTable::Sparse { log_len, entries } => {
-                // The entries are sorted, so each half (the high one less `h`) is
-                // already sorted: one merge, no sort.
                 let h = 1u64 << (*log_len - 1);
-                let split = entries.partition_point(|e| e.0 < h);
-                let (lo, hi) = entries.split_at(split);
-                // The merge's length, counted first, so the buffer is exact.
-                let (mut i, mut j, mut len) = (0, 0, 0);
-                while i < lo.len() && j < hi.len() {
-                    let (a, b) = (lo[i].0, hi[j].0 - h);
-                    i += usize::from(a <= b);
-                    j += usize::from(b <= a);
-                    len += 1;
-                }
-                len += (lo.len() - i) + (hi.len() - j);
-                let mut out: Vec<(u64, F128)> = Vec::with_capacity(len);
-                let (mut i, mut j) = (0, 0);
-                while i < lo.len() || j < hi.len() {
-                    let (x, v) = match (lo.get(i), hi.get(j)) {
-                        (Some(&(a, va)), Some(&(b, vb))) if a == b - h => {
-                            i += 1;
-                            j += 1;
-                            (a, va + alpha * (va + vb))
-                        }
-                        (Some(&(a, va)), Some(&(b, _))) if a < b - h => {
-                            i += 1;
-                            (a, va + alpha * va)
-                        }
-                        (Some(&(a, va)), None) => {
-                            i += 1;
-                            (a, va + alpha * va)
-                        }
-                        (_, Some(&(b, vb))) => {
-                            j += 1;
-                            (b - h, alpha * vb)
-                        }
-                        (None, None) => unreachable!("the loop's guard"),
-                    };
-                    if !v.is_zero() {
-                        out.push((x, v));
-                    }
-                }
+                // One product an output entry, all by `alpha`.
+                let out = morps_field::by_constant!(alpha, entries.len(), |mul| merge_halves(entries, h, |lo, hi| lo + mul(lo + hi)));
                 *entries = out;
                 *log_len -= 1;
             }
@@ -463,6 +425,52 @@ fn sparse_dot(entries: &[(u64, F128)], h: u64, z: &Zeroizer) -> F128 {
         }
     };
     par_ranges(entries.len(), |r| [dot(&entries[r])])[0]
+}
+
+/// A sorted sparse table over `2h` indices with its top variable bound:
+/// each output entry `rule(lo, hi)`, the entries at `x` and `x + h` (zero
+/// where absent), zeros dropped. The halves are each sorted (the high one
+/// less `h`): one merge, no sort.
+pub(crate) fn merge_halves(entries: &[(u64, F128)], h: u64, rule: impl Fn(F128, F128) -> F128) -> Vec<(u64, F128)> {
+    let split = entries.partition_point(|e| e.0 < h);
+    let (lo, hi) = entries.split_at(split);
+    // The merge's length, counted first, so the buffer is exact.
+    let (mut i, mut j, mut len) = (0, 0, 0);
+    while i < lo.len() && j < hi.len() {
+        let (a, b) = (lo[i].0, hi[j].0 - h);
+        i += usize::from(a <= b);
+        j += usize::from(b <= a);
+        len += 1;
+    }
+    len += (lo.len() - i) + (hi.len() - j);
+    let mut out: Vec<(u64, F128)> = Vec::with_capacity(len);
+    let (mut i, mut j) = (0, 0);
+    while i < lo.len() || j < hi.len() {
+        let (x, v) = match (lo.get(i), hi.get(j)) {
+            (Some(&(a, va)), Some(&(b, vb))) if a == b - h => {
+                i += 1;
+                j += 1;
+                (a, rule(va, vb))
+            }
+            (Some(&(a, va)), Some(&(b, _))) if a < b - h => {
+                i += 1;
+                (a, rule(va, F128::ZERO))
+            }
+            (Some(&(a, va)), None) => {
+                i += 1;
+                (a, rule(va, F128::ZERO))
+            }
+            (_, Some(&(b, vb))) => {
+                j += 1;
+                (b - h, rule(F128::ZERO, vb))
+            }
+            (None, None) => unreachable!("the loop's guard"),
+        };
+        if !v.is_zero() {
+            out.push((x, v));
+        }
+    }
+    out
 }
 
 /// A sparse table's round over sorted entries spanning `2h` indices:

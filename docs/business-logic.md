@@ -241,7 +241,8 @@ over its own rows and `μ` as its two factors, never the stacked box, and a
 vector rider's weight by its block (`hadamard::Prover`,
 `hadamard::Stripped`). The bit-form
 entries are read in one index (`Views::raw_shares`, `rows_in_host_order`,
-`rider_row_fixed`, `mle_rows`), each pass at a few ns an entry. The shares
+`rider_row_fixed`, `mle_rows`), each pass at a few ns an entry; a
+coefficient of one, most of `R`'s, adds its weight without a product. The shares
 are taken once for every child, because the tiles are every child's.
 Measured costs are in §9; what the box still costs, and how the selection
 could remove it, is in §12.

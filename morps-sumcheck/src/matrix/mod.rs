@@ -281,8 +281,9 @@ impl Lanes {
     /// of `at`: `scale` times them, its cell 0 at cube column `c0`. A cell
     /// is two lanes: its entry at power `0` is one weight `w` with bit
     /// weights `w·x^u`, a term with slots `x^z` whose second lane carries
-    /// `w·x^64`; a cell read at another power keeps its bit weights, `Φ`'s
-    /// row `k` times the entry, made once for every copy.
+    /// `w·x^64`; a cell read at other powers keeps its bit weights `cᵀ·Φ`
+    /// ([`morps_cart::builtin::phi_combine`]), made once for every copy
+    /// (`docs/sumcheck-kernels.md` §5).
     pub fn power(&mut self, t: &PowerTable, at: &[(usize, F128)]) {
         use rayon::prelude::*;
         assert!(t.raw.is_empty() && at.iter().all(|(c0, _)| c0.is_multiple_of(128)), "a power form of whole cells, with no bit-form entries");
@@ -298,32 +299,13 @@ impl Lanes {
                 outer[lane + 1] += w * phi[64];
             }
         }
-        // A cell's slots in parallel too: one cell may hold most of the entries.
         let rest: Vec<(usize, Vec<F128>)> = cells
             .par_iter()
             .filter(|c| power(&c[c.len() - 1]) != 0)
             .map(|c| {
-                let high = || c.iter().filter(|e| power(e) != 0);
-                let w = |u| high().fold(morps_field::kernels::Acc256::zero(), |mut a, e| (a.mac(e.1, phi[(power(e) << LOG_PACKING) | u]), a).1).reduce();
-                if !morps_field::cmul::SOFTWARE {
-                    return ((c[0].0 >> LOG_PACKING) as usize, (0..PACKING).into_par_iter().map(w).collect());
-                }
-                // Off a carry-less multiply an entry's 128 products are by one
-                // value: its tables, then a lookup a slot; the entries cut
-                // into tasks, about 1.3 µs each.
-                let add = |mut ws: Vec<F128>, e: &(u64, F128)| {
-                    let (t, row) = (morps_field::cmul::MulBy::new(e.1), &phi[power(e) << LOG_PACKING..][..PACKING]);
-                    ws.iter_mut().zip_eq(row).for_each(|(w, &p)| *w += t.mul(p));
-                    ws
-                };
-                let zero = || vec![F128::ZERO; PACKING];
-                let ws = c
-                    .par_iter()
-                    .with_min_len(morps_field::par::min_len(c.len(), 1_300 * c.len()))
-                    .filter(|e| power(e) != 0)
-                    .fold(zero, add)
-                    .reduce(zero, |mut a, b| (a.iter_mut().zip_eq(&b).for_each(|(a, &b)| *a += b), a).1);
-                ((c[0].0 >> LOG_PACKING) as usize, ws)
+                let mut v = [F128::ZERO; PACKING];
+                c.iter().filter(|e| power(e) != 0).for_each(|e| v[power(e)] = e.1);
+                ((c[0].0 >> LOG_PACKING) as usize, morps_cart::builtin::phi_combine(&v).to_vec())
             })
             .collect();
         for &(c0, scale) in at {

@@ -187,15 +187,22 @@ pub(crate) fn layer_body_grouped<K: Sink>(ch: &mut K, buf: &mut ChiTable, groupe
     // and the +64/+128 views survive.
     let table = buf;
     table.materialize(bits, nu, ell, rs_h.as_bound(), groups);
-    let p_packed = pack_p(p);
+    let m = nu - ell;
+    // The tail runs in cycle coordinates (docs/sumcheck-kernels.md §7.2).
+    let cycles = (m > 0).then(|| Cycles::new(&pack_p(p)));
+    if let Some(cy) = &cycles {
+        table.encode(cy);
+    }
 
     // ---- remaining instance rounds: Gruen lookahead, 2 per pass, then
     // an odd trailing round, through the sink's walker. A pass's first
     // round computes its grid; its second reads the grid at the first's
     // challenge; the quads fold as the next round opens.
     morps_core::probe::mark("stmt.chi.tail_rounds");
-    let m = nu - ell;
-    let terms = if m >= 2 { table.template_terms(&p_packed) } else { Vec::new() };
+    let terms = match &cycles {
+        Some(cy) if m >= 2 => table.template_terms(cy),
+        _ => Vec::new(),
+    };
     let mut wdiv = F128::ONE;
     let (mut qg, mut rx) = ([[F128::ZERO; 3]; 3], F128::ZERO);
     let (rs_tail, next) = ch.eq_rounds::<EqTail>("keccak layer", &tau_h[ell..], sigma, |k, prev, sigma| {
@@ -218,15 +225,13 @@ pub(crate) fn layer_body_grouped<K: Sink>(ch: &mut K, buf: &mut ChiTable, groupe
             let scale = wdiv;
             // sigma-recovery of the (1,1) cell needs ax, ay != 0.
             let rec = ax != F128::ZERO && ay != F128::ZERO;
-            let (grid, lc) = table.grid(&eq_suf, &p_packed, &terms, rec);
+            let cy = cycles.as_ref().expect("a tail round's coordinates");
+            let grid = table.grid(&eq_suf, cy, &terms, rec);
             for x in 0..3 {
                 for y in 0..3 {
                     qg[x][y] = scale * grid[x][y];
                 }
             }
-            qg[0][0] += scale * lc[0];
-            qg[0][1] += scale * lc[1];
-            qg[1][0] += scale * lc[2];
             if rec {
                 // sigma = (1+ax) Hx(0) + ax Hx(1) with Hx(v) =
                 // (1+ay) Q(v,0) + ay Q(v,1), all in the scaled domain:
@@ -234,55 +239,19 @@ pub(crate) fn layer_body_grouped<K: Sink>(ch: &mut K, buf: &mut ChiTable, groupe
                 let hx0 = (F128::ONE + ay) * qg[0][0] + ay * qg[0][1];
                 let hx1 = (sigma + (F128::ONE + ax) * hx0) * ax.invert().expect("rec ax != 0");
                 qg[1][1] = (hx1 + (F128::ONE + ay) * qg[1][0]) * ay.invert().expect("rec ay != 0");
-            } else {
-                qg[1][1] += scale * lc[3];
             }
             // s(X) = eq(ax, X) Hx(X).
             let hx = [(F128::ONE + ay) * qg[0][0] + ay * qg[0][1], (F128::ONE + ay) * qg[1][0] + ay * qg[1][1], (F128::ONE + ay) * qg[2][0] + ay * qg[2][1]];
             let hx = quad_coeffs(hx[0], hx[1], hx[2]);
             return (EqTail::new([hx[1], hx[2]]), Some(hx[0]));
         }
-        // The odd trailing round, on the last two blocks side by side.
+        // The odd trailing round, on the last two blocks side by side: one
+        // block left, so its weight is eq_suf[0] times the layer's.
         let folded = table.pair();
-        let h = LIVE_CELLS;
         wdiv *= (F128::ONE + ax).invert().expect("point coordinate is 1");
-        let scale = wdiv;
-        // The odd round always lands on a single packed block, so its
-        // weight is just eq_suf[0] * P — computed per cell, never
-        // materialized.
-        let e0 = eq_suf[0];
-        // product grid over X in {0,1,inf} + linear at the two corners;
-        // the chi views wrap via the per-x offset tables.
-        let mut g = [Acc256::zero(), Acc256::zero(), Acc256::zero()];
-        let mut l = [Acc256::zero(), Acc256::zero()];
-        for y in 0..5usize {
-            for xw in 0..5usize {
-                let base = y * 320 + xw * 64;
-                let (d1, d2) = (VIEW1_OFF[xw], VIEW2_OFF[xw]);
-                for z in 0..64usize {
-                    let j = base + z;
-                    let pv = p_packed[j];
-                    if pv == F128::ZERO {
-                        continue;
-                    }
-                    let w = e0 * pv;
-                    let v1 = (j as isize + d1) as usize;
-                    let v2 = (j as isize + d2) as usize;
-                    let (l0, l1) = (folded[v1], folded[h + v1]);
-                    let (r0, r1) = (folded[v2], folded[h + v2]);
-                    let wl0 = w * l0;
-                    let wl1 = w * l1;
-                    g[0].mac(wl0, r0);
-                    g[1].mac(wl1, r1);
-                    g[2].mac(wl0 + wl1, r0 + r1);
-                    l[0].mac(w, folded[j] + folded[v2]);
-                    l[1].mac(w, folded[h + j] + folded[h + v2]);
-                }
-            }
-        }
-        let q0 = scale * (g[0].reduce() + l[0].reduce());
-        let q1 = scale * (g[1].reduce() + l[1].reduce());
-        let qi = scale * g[2].reduce();
+        let w = wdiv * eq_suf[0];
+        let cy = cycles.as_ref().expect("a tail round's coordinates");
+        let [q0, q1, qi] = cy.line(&folded[..LIVE_CELLS], &folded[LIVE_CELLS..2 * LIVE_CELLS]).map(|v| w * v);
         let q = quad_coeffs(q0, q1, qi);
         (EqTail::new([q[1], q[2]]), Some(q[0]))
     });
@@ -302,10 +271,14 @@ pub(crate) fn layer_body_grouped<K: Sink>(ch: &mut K, buf: &mut ChiTable, groupe
         }
         None => table.last(),
     };
-    // Expand the surviving packed block back to the 4096-cell layout
-    // (pad rows zero) so the dense z/y phase runs on the full tensor
-    // index space.
-    let mut folded = expand_packed_block(last);
+    // Decode the surviving packed block and expand it back to the
+    // 4096-cell layout (pad rows zero) so the dense z/y phase runs on the
+    // full tensor index space.
+    let last = match &cycles {
+        Some(cy) => cy.decode(last),
+        None => last.to_vec(),
+    };
+    let mut folded = expand_packed_block(&last);
     fill_ghosts(&mut folded);
 
     // ---- dense z (6) and y (3) rounds through the sink's walker, each

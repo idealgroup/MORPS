@@ -298,16 +298,25 @@ impl<'a, 'm> RoundsProver<'a, 'm> {
         // A stream's scalar reads at most its table's `2^{cur+1}` entries,
         // about a nanosecond each.
         let per = morps_field::par::min_len(n, n << (cur + 1));
+        // Streams on one table at one point send one scalar, computed once:
+        // each tabled stream's first such stream.
+        let key = |s: &Stream| match s {
+            Stream::Tables { table, slot, eq } => Some((if i < nu_r { *table } else { *slot }, *eq)),
+            Stream::Rides(_) => None,
+        };
+        let first: Vec<usize> = (0..n).map(|k| key(&self.streams[k]).and_then(|q| (0..k).find(|&j| key(&self.streams[j]) == Some(q))).unwrap_or(k)).collect();
         // Each stream's scalar, and (debug builds) a tabled one's `h(0)`.
-        let (true_f, lows): (Vec<F128>, Vec<Option<F128>>) = self
+        let (mut true_f, mut lows): (Vec<F128>, Vec<Option<F128>>) = self
             .streams
             .par_iter_mut()
+            .enumerate()
             .with_min_len(per)
-            .map(|stream| {
+            .map(|(k, stream)| {
                 match stream {
                     // A riding claim's scalar is its rider's, which checks its
                     // own chain.
                     Stream::Rides(r) => (r.scalar(), None),
+                    Stream::Tables { .. } if first[k] != k => (F128::ZERO, None),
                     Stream::Tables { table, slot, eq } => {
                         let eq_low = &eqs[*eq];
                         let f = if i < nu_r { tables[*table].round_scalar(eq_low) } else { phase2[*slot].round_scalar(eq_low) };
@@ -320,6 +329,9 @@ impl<'a, 'm> RoundsProver<'a, 'm> {
                 }
             })
             .unzip();
+        for (k, &j) in first.iter().enumerate().filter(|(k, j)| k != *j) {
+            (true_f[k], lows[k]) = (true_f[j], lows[j]);
+        }
         // Internal consistency: σ_i = h(0) + β_i·f, which holds when the
         // claim is true (an honesty check, on the driving thread).
         for (k, (&f, u)) in true_f.iter().zip_eq(&lows).enumerate() {
@@ -381,7 +393,8 @@ impl<'a, 'm> RoundsProver<'a, 'm> {
     /// The round's challenge, squeezed after its messages: the clear batch's
     /// recovery and its weights folded, every committed claim's chain
     /// advanced, the point recorded and every live table folded.
-    pub(super) fn bind(&mut self, alpha: F128) {
+    pub(super) fn bind(&mut self, c: &Challenge) {
+        let alpha = c.alpha();
         if self.n_batched() > 0 {
             // Mirror the verifier: c1 from the running sum, then g(α).
             let (c0, c2) = self.pair;
@@ -395,7 +408,7 @@ impl<'a, 'm> RoundsProver<'a, 'm> {
         self.finish_round(alpha);
         for (s, &f) in self.streams.iter_mut().zip_eq(&self.true_f) {
             if let Stream::Rides(r) = s {
-                r.bind(alpha, f);
+                r.bind(c, f);
             }
         }
         self.round += 1;

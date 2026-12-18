@@ -14,7 +14,7 @@
 
 use std::sync::OnceLock;
 
-use morps_field::{F128, PACKING};
+use morps_field::{F128, F256Unreduced, PACKING, ZipEq};
 
 /// `β_u = x^u`, `u < 128`, the packing basis: only bit `u` set, so a cell
 /// is `Σ_u bit_u(cell)·β_u` exactly.
@@ -94,6 +94,137 @@ pub fn phi() -> &'static [F128] {
     })
 }
 
+/// **`cᵀ·Φ`**, the bit weights `w[u] = Σ_k c[k]·Φ[k, u]` of a cell read
+/// at the Frobenius powers `c` (`docs/sumcheck-kernels.md` §5). At
+/// most [`DIRECT_POWERS`] nonzero powers, or under a carry-less multiply,
+/// each adds its row of `Φ` (unreduced products); otherwise the
+/// normal-basis correlation: with `θ_j = θ^(2^j)` and
+/// `β_u = Σ_j N[u, j]·θ_j`, `w[u] = Σ_j N[u, j]·D[j]`,
+/// `D[j] = Σ_k c[k]·θ_(j+k mod 128)`, `3^7` unreduced products by
+/// Karatsuba, `128` reductions, then additions.
+pub fn phi_combine(c: &[F128; PACKING]) -> [F128; PACKING] {
+    let powers = c.iter().filter(|v| !v.is_zero()).count();
+    if !morps_field::cmul::SOFTWARE || powers <= DIRECT_POWERS {
+        let t = phi();
+        return std::array::from_fn(|u| {
+            let mut acc = morps_field::kernels::Acc256::zero();
+            for (k, &v) in c.iter().enumerate().filter(|(_, v)| !v.is_zero()) {
+                acc.mac(v, t[k * PACKING + u]);
+            }
+            acc.reduce()
+        });
+    }
+    normal_combine(c)
+}
+
+/// [`phi_combine`] by the normal-basis correlation, at any `c`.
+fn normal_combine(c: &[F128; PACKING]) -> [F128; PACKING] {
+    let nb = normal_basis();
+    let rev: [F128; PACKING] = std::array::from_fn(|m| c[m.wrapping_neg() & (PACKING - 1)]);
+    let mut prod = [F256Unreduced::ZERO; 2 * PACKING];
+    let (mut sums, mut mids) = ([F128::ZERO; 2 * PACKING], [F256Unreduced::ZERO; 2 * PACKING]);
+    karatsuba(&rev, &nb.theta, &mut prod, (&mut sums, &mut mids));
+    let d: [F128; PACKING] = std::array::from_fn(|j| (prod[j] ^ prod[j + PACKING]).reduce());
+    std::array::from_fn(|u| {
+        let (mut acc, mut bits) = (F128::ZERO, nb.coords[u]);
+        while bits != 0 {
+            acc += d[bits.trailing_zeros() as usize];
+            bits &= bits - 1;
+        }
+        acc
+    })
+}
+
+/// `(I ⊗ Φᵀ)·y`: a vector over `(k, c)` spread to `(u, c)`, a cell at a
+/// time by [`phi_combine`], a zero cell left zero.
+pub fn spread_powers(y: &[F128]) -> Vec<F128> {
+    let mut out = vec![F128::ZERO; y.len()];
+    for (ys, dst) in y.as_chunks::<PACKING>().0.iter().zip_eq(out.as_chunks_mut::<PACKING>().0) {
+        if ys.iter().any(|v| !v.is_zero()) {
+            *dst = phi_combine(ys);
+        }
+    }
+    out
+}
+
+/// Nonzero powers above which [`phi_combine`] takes the normal-basis
+/// correlation under the software field: a row is `128` products and the
+/// correlation about `2,200`.
+pub const DIRECT_POWERS: usize = 16;
+
+/// A normal basis `θ_j = θ^(2^j)` and the packing basis in it:
+/// `β_u = Σ_j bit_j(coords[u])·θ_j`.
+struct NormalBasis {
+    theta: [F128; PACKING],
+    coords: [u128; PACKING],
+}
+
+/// The normal basis of the first `θ = x^121 + s` whose conjugates are
+/// independent over `F₂`. In degree `2^7` an element is normal exactly
+/// when its trace is `1`; under `x^128 + x^7 + x^2 + x + 1` every `x^i`
+/// below `x^121` has trace `0` and `x^121` trace `1`, so `s = 0` is taken.
+fn normal_basis() -> &'static NormalBasis {
+    static NB: OnceLock<NormalBasis> = OnceLock::new();
+    NB.get_or_init(|| (0u128..).find_map(|s| NormalBasis::of(F128::from_u128(1 << 121 | s))).expect("a normal element exists"))
+}
+
+impl NormalBasis {
+    /// `θ`'s orbit and, by Gauss–Jordan over `F₂`, each bit `x^b` in it,
+    /// then each `β_u` as the sum of its bits'; `None` if the orbit is
+    /// dependent. A row keeps `bits = Σ_j bit_j(coords)·θ_j`.
+    fn of(theta: F128) -> Option<Self> {
+        let theta = orbit(theta);
+        let mut rows: [(u128, u128); PACKING] = std::array::from_fn(|j| (theta[j].to_u128(), 1u128 << j));
+        for col in 0..PACKING {
+            let pivot = (col..PACKING).find(|&r| rows[r].0 >> col & 1 == 1)?;
+            rows.swap(col, pivot);
+            let p = rows[col];
+            for (r, row) in rows.iter_mut().enumerate() {
+                if r != col && row.0 >> col & 1 == 1 {
+                    *row = (row.0 ^ p.0, row.1 ^ p.1);
+                }
+            }
+        }
+        let coords = std::array::from_fn(|u| {
+            let mut bits = packing_basis(u).to_u128();
+            let mut acc = 0u128;
+            while bits != 0 {
+                acc ^= rows[bits.trailing_zeros() as usize].1;
+                bits &= bits - 1;
+            }
+            acc
+        });
+        Some(Self { theta, coords })
+    }
+}
+
+/// `out = a·b` as polynomials of `a.len()` (a power of two) coefficients,
+/// unreduced, `out` twice as long; each scratch at least `2·a.len()`.
+fn karatsuba(a: &[F128], b: &[F128], out: &mut [F256Unreduced], (sums, mids): (&mut [F128], &mut [F256Unreduced])) {
+    let n = a.len();
+    if n == 1 {
+        (out[0], out[1]) = (a[0].mul_unreduced(b[0]), F256Unreduced::ZERO);
+        return;
+    }
+    let h = n / 2;
+    let (lo, hi) = out.split_at_mut(n);
+    karatsuba(&a[..h], &b[..h], lo, (sums, mids));
+    karatsuba(&a[h..], &b[h..], hi, (sums, mids));
+    let (ab, sums) = sums.split_at_mut(n);
+    let (mid, mids) = mids.split_at_mut(n);
+    let (sa, sb) = ab.split_at_mut(h);
+    for i in 0..h {
+        (sa[i], sb[i]) = (a[i] + a[h + i], b[i] + b[h + i]);
+    }
+    karatsuba(sa, sb, mid, (sums, mids));
+    for i in 0..n {
+        mid[i] ^= out[i] ^ out[n + i];
+    }
+    for (o, &m) in out[h..h + n].iter_mut().zip_eq(mid.iter()) {
+        *o ^= m;
+    }
+}
+
 /// `D`, row `i` then column `u`, `128²` entries flat.
 pub fn untwisted_duals() -> &'static [F128] {
     static TABLE: OnceLock<Vec<F128>> = OnceLock::new();
@@ -115,6 +246,25 @@ pub fn untwisted_duals() -> &'static [F128] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both ways of `cᵀ·Φ` are `Φ` written out, at a full, a sparse and a
+    /// zero power vector.
+    #[test]
+    fn the_phi_product_is_the_rows_of_phi() {
+        let t = phi();
+        let mut x = F128::from_u128(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834);
+        let mut next = || {
+            x = x * x + F128::from_u128(3);
+            x
+        };
+        let full: [F128; PACKING] = std::array::from_fn(|_| next());
+        let sparse: [F128; PACKING] = std::array::from_fn(|k| if k % 37 == 5 { next() } else { F128::ZERO });
+        for c in [full, sparse, [F128::ZERO; PACKING]] {
+            let want: Vec<F128> = (0..PACKING).map(|u| (0..PACKING).fold(F128::ZERO, |a, k| a + c[k] * t[k * PACKING + u])).collect();
+            assert_eq!(phi_combine(&c).to_vec(), want);
+            assert_eq!(normal_combine(&c).to_vec(), want);
+        }
+    }
 
     /// The dual is a dual: `Tr(β_u^∨·β_v) = [u = v]`.
     #[test]

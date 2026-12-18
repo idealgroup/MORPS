@@ -22,7 +22,7 @@ use morps_core::probe::mark;
 use morps_core::sym::{Arith, Claim, Constants, Domain, Leaf, Sinks, Source};
 use morps_core::{F128, StreamError, VerifyError};
 use morps_field::{LOG_PACKING, PACKING, ZipEq, eq_table};
-use morps_sumcheck::fold::{FOLD_SHAPE, FoldScalar, Rider, RiderIn, RiderPair, StrippedStream, rider_step};
+use morps_sumcheck::fold::{Challenge, FOLD_SHAPE, FoldScalar, Rider, RiderIn, RiderPair, StrippedStream, rider_step};
 use morps_sumcheck::hadamard::{GateRound, prefix_eq, prefix_eq_table};
 use morps_sumcheck::matrix::FoldMatrixProver;
 use morps_sumcheck::sumcheck::{DensePair, PairSource, pair_sums};
@@ -1314,14 +1314,7 @@ pub fn prove<S: Sinks>(
     // Each group's ties at `eq(τ_tie)`, weighted by `eq(τ_g, g)` past one
     // group: its batch's share of the weight (`docs/stacked-groups.md` §2).
     let e_tau_g = morps_core::mle::eq_table_in(tau_g);
-    let ties: Vec<Vec<F128>> = tau_ties
-        .iter()
-        .enumerate()
-        .map(|(g, t)| {
-            let e = eq_table(t);
-            if e_tau_g.len() == 1 { e } else { e.iter().map(|x| *x * e_tau_g[g]).collect() }
-        })
-        .collect();
+    let ties: Vec<Vec<F128>> = tau_ties.iter().enumerate().map(|(g, t)| morps_field::eq_table_scaled(t, e_tau_g[g])).collect();
 
     mark("sc.views");
     // The views over each child's rows — `V_g` on its `Aux` cells plus `R`
@@ -1376,10 +1369,7 @@ pub fn prove<S: Sinks>(
         }
         // `μ`'s row factor: the constrained rows' eq prefix, at the group's
         // `eq(τ_g, g)` past one group, and its ties.
-        let mut mu1 = prefix_eq_table(tau_j, shape.n_c as usize, live);
-        if e_tau_g.len() > 1 {
-            mu1.iter_mut().for_each(|m| *m *= e_tau_g[g]);
-        }
+        let mut mu1 = prefix_eq_table(tau_j, shape.n_c as usize, live, e_tau_g[g]);
         mu1.iter_mut().zip_eq(&vm).for_each(|(m, t)| *m += *t);
         had.push((views_g, morps_sumcheck::hadamard::Mu { rows: mu1, children: eq_table(tau_c) }));
     }
@@ -1389,10 +1379,7 @@ pub fn prove<S: Sinks>(
     // (`docs/business-logic.md` §4), are group 0's high half, at its
     // `eq(τ_g, 0)` past one group (`docs/business-logic.md` §5.4).
     let high = app_views.map(|hi| {
-        let mut low = eq_table(&tau_j[..shape0.app.shape.lg_rows as usize]);
-        if e_tau_g.len() > 1 {
-            low.iter_mut().for_each(|x| *x *= e_tau_g[0]);
-        }
+        let low = morps_field::eq_table_scaled(&tau_j[..shape0.app.shape.lg_rows as usize], e_tau_g[0]);
         let mut mu_hi = vec![F128::ZERO; shape0.live_rows()];
         for (t, _) in transition.iter().enumerate().filter(|(_, e)| **e) {
             let at = t << shape0.app.shape.lg_rows;
@@ -1496,8 +1483,9 @@ pub fn prove<S: Sinks>(
             u_cols.iter_mut().enumerate().filter(|(c, _)| k < nu_c(*c)).for_each(|(_, u)| u.bind(r));
             hp.bind(r);
             if shared {
+                let c = Challenge::new(r);
                 for (rd, &f) in riders.iter_mut().zip_eq(&fs).chain(rest_rows.iter_mut().zip_eq(&gs)) {
-                    rd.bind(r, f);
+                    rd.bind(&c, f);
                 }
             }
             r
@@ -1561,8 +1549,9 @@ pub fn prove<S: Sinks>(
     for _ in 0..VIEW_ROUNDS {
         let (fs, gs) = send_riders(riders, &mut rest_rows, p);
         let r = p.challenge();
+        let c = Challenge::new(r);
         for (rd, &f) in riders.iter_mut().zip_eq(&fs).chain(rest_rows.iter_mut().zip_eq(&gs)) {
-            rd.bind(r, f);
+            rd.bind(&c, f);
         }
         vs.push(r);
     }
@@ -1687,12 +1676,9 @@ impl UTerm<'_> {
     /// at `128·(at + phys(c))`, power 0 of the row's element — what `R`'s
     /// power form holds for a cell it reads — sorted, each once.
     fn entries(&self, at: u64) -> Vec<(u64, F128)> {
-        let (map, eq) = (&self.shape.row, &eq_table(self.a));
-        let mut out: Vec<(u64, F128)> = map
-            .pieces
-            .iter()
-            .flat_map(|q| (0..q.len).map(move |i| (at + ((map.at + q.elem + i) << LOG_PACKING), self.eta * eq[(q.col + i) as usize])))
-            .collect();
+        let (map, eq) = (&self.shape.row, &morps_field::eq_table_scaled(self.a, self.eta));
+        let mut out: Vec<(u64, F128)> =
+            map.pieces.iter().flat_map(|q| (0..q.len).map(move |i| (at + ((map.at + q.elem + i) << LOG_PACKING), eq[(q.col + i) as usize]))).collect();
         out.sort_unstable_by_key(|x| x.0);
         out
     }
@@ -1704,10 +1690,9 @@ impl UTerm<'_> {
         if !shape.sends_weight() {
             return Vec::new();
         }
-        let scale = self.eta.square();
         let at = weight_col(shape);
-        let e = eq_table(self.r_t);
-        e[..e.len() - 1].iter().enumerate().map(|(t, x)| (at + t as u64, scale * *x)).collect()
+        let e = morps_field::eq_table_scaled(self.r_t, self.eta.square());
+        e[..e.len() - 1].iter().enumerate().map(|(t, &x)| (at + t as u64, x)).collect()
     }
 }
 

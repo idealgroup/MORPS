@@ -362,7 +362,7 @@ pub fn prove<S: Sinks>(ch: &mut Prover<S>, inst: &QueryInstance<'_>) -> QueryCla
     ch.run_phase(OUTPUT, 0, |s| s.message(ClaimedSum::new([top_eval])));
 
     // Each child's σ_c, and `t(r, c) = Σ_q w_{c,q}·E(p_{c,q}, r)`.
-    let w = morps_sumcheck::hadamard::prefix_eq_table(alpha_q, live, 1 << alpha_q.len());
+    let w = morps_sumcheck::hadamard::prefix_eq_table(alpha_q, live, 1 << alpha_q.len(), F128::ONE);
     let ec = eq_table(alpha_c);
     let wq = |c: usize, q: usize| w[q] * ec[c];
     let rows_n = 1usize << n_r;

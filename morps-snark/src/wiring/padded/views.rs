@@ -564,18 +564,15 @@ impl<'a> ViewsBits<'a> {
             let r = r as usize;
             acc.fill(F128::ZERO);
             let at = v.m.span(r);
+            // A coefficient of one (most of `R`'s) adds its weight.
             for (&s, &c) in read.of_entry[at.clone()].iter().zip_eq(&v.m.coefs.of_entry[at]) {
-                let coef = v.m.coefs.table[c as usize];
-                for (a, w) in acc.iter_mut().zip_eq(&weights) {
-                    *a += coef * w[s as usize];
-                }
+                let coef = (c != 0).then(|| v.m.coefs.table[c as usize]);
+                add_weighted(&mut acc, &weights, s as usize, coef);
             }
             if ix.rows.get(run).is_some_and(|&x| x as usize == r) {
                 let at = ix.run(run);
                 for (e, &s) in v.raw[at.clone()].iter().zip_eq(&ix.read.of_entry[at]) {
-                    for (a, w) in acc.iter_mut().zip_eq(&raw_weights) {
-                        *a += e.2 * w[s as usize];
-                    }
+                    add_weighted(&mut acc, &raw_weights, s as usize, (e.2 != F128::ONE).then_some(e.2));
                 }
                 run += 1;
             }
@@ -830,7 +827,7 @@ impl morps_sumcheck::matrix::FoldMatrixProver for ViewsBits<'_> {
             let er = eq.at(r as usize);
             let at = ix.run(i);
             for (e, &s) in v.raw[at.clone()].iter().zip_eq(&ix.read.of_entry[at]) {
-                acc[s as usize] += e.2 * er;
+                acc[s as usize] += if e.2 == F128::ONE { er } else { e.2 * er };
             }
         }
         let raw = std::sync::Arc::new(ix.read.cols.iter().zip_eq(&acc).filter(|e| !e.1.is_zero()).map(|(&c, &x)| (u64::from(c), x)).collect::<Vec<_>>());
@@ -875,5 +872,15 @@ impl morps_sumcheck::matrix::ColumnWeight for Views {
                 dst[k as usize - slots.start] += scale * v * rows.at(r as usize);
             }
         }
+    }
+}
+
+/// `acc[i] += coef·weights[i][s]` for every claim `i`, a coefficient of
+/// one (`None`) adding the weight itself.
+#[inline]
+fn add_weighted(acc: &mut [F128], weights: &[Vec<F128>], s: usize, coef: Option<F128>) {
+    match coef {
+        None => acc.iter_mut().zip_eq(weights).for_each(|(a, w)| *a += w[s]),
+        Some(c) => acc.iter_mut().zip_eq(weights).for_each(|(a, w)| *a += c * w[s]),
     }
 }

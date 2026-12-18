@@ -115,22 +115,6 @@ impl<'a> FrobeniusExpanded<'a> {
     fn at_power(k: usize, cells: &[F128]) -> Vec<F128> {
         morps_core::mle::index_point(k, LOG_PACKING).into_iter().chain(cells.iter().copied()).collect()
     }
-
-    /// `(I ⊗ Φᵀ)·y`: a vector over `(k, c)` spread to `(u, c)`.
-    fn spread_powers(&self, y: &[F128]) -> Vec<F128> {
-        let mut out = vec![F128::ZERO; y.len()];
-        for (c, ys) in y.chunks(PACKING).enumerate() {
-            for (k, &v) in ys.iter().enumerate() {
-                if v.is_zero() {
-                    continue;
-                }
-                for u in 0..PACKING {
-                    out[PACKING * c + u] += v * self.phi(k, u);
-                }
-            }
-        }
-        out
-    }
 }
 
 impl FoldMatrixProver for FrobeniusExpanded<'_> {
@@ -158,10 +142,10 @@ impl FoldMatrixProver for FrobeniusExpanded<'_> {
         self.inner.apply(&x)
     }
     fn apply_transpose(&self, w: &[F128]) -> Vec<F128> {
-        self.spread_powers(&self.inner.apply_transpose(w))
+        morps_cart::builtin::spread_powers(&self.inner.apply_transpose(w))
     }
     fn transpose_eq(&self, w: &crate::eqmat::EqSum) -> Vec<F128> {
-        self.spread_powers(&self.inner.transpose_eq(w))
+        morps_cart::builtin::spread_powers(&self.inner.transpose_eq(w))
     }
     /// `Σ_k φ[k] · V·eq(bits(k) ‖ c)`: one of `V`'s column evaluations a power.
     fn apply_eq(&self, col: &[F128]) -> Vec<F128> {

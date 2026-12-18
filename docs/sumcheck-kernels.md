@@ -464,11 +464,23 @@ every other matrix a claim row names adds its columns under its batched
 - A row face in power form (`Lanes::power`, of
   `FoldMatrixProver::rider_row_fixed`: a views matrix's bit form): a cell
   is two lanes. Its entry at power `0` is one weight `w` with bit weights
-  `w·x^u`, a term with slots `x^z` whose second lane carries `w·x^64`. An
-  entry at another power `k` contributes `v·Φ[k, u]` to its 128 slots;
-  off a carry-less multiply those are one `cmul::MulBy(v)` and 128
-  lookups. A
-  cell read at another Frobenius power keeps its bit weights. The face is
+  `w·x^u`, a term with slots `x^z` whose second lane carries `w·x^64`. A
+  cell read at another Frobenius power keeps its bit weights
+  `w[u] = Σ_k c[k]·Φ[k, u]` over its entries `c[k]` at powers `k ≠ 0`.
+  These are `cᵀ·Φ` (`morps_cart::builtin::phi_combine`, the one product
+  by `Φ`: a `PowerLow` rider's last cell table, a Frobenius expansion's
+  transpose and the CART `Frob` node's take it too). At most 16 powers,
+  or under a carry-less multiply, each adds its row of `Φ` times the
+  entry (128 unreduced products). At more under the software field, it
+  takes the product
+  in a normal basis `θ_j = θ^(2^j)`, where the Frobenius is a cyclic
+  shift: with `x^u = Σ_j N[u, j]·θ_j`, `w[u] = Σ_j N[u, j]·D[j]` and
+  `D[j] = Σ_k c[k]·θ_(j+k mod 128)` a cyclic correlation, `3^7 = 2,187`
+  unreduced products by Karatsuba against `128²`, then `N`'s additions.
+  The hardware field keeps the rows. `θ` is the
+  first normal element from `x^121` (in degree `2^7`, normal is trace
+  `1`, and every `x^i` below `x^121` has trace `0` under the field's
+  polynomial). The face is
   the one the row's riders ride (`linrows::RowFace`), built for the row if
   none rode it, and a stacked matrix's is added once a child at that
   child's `eq` factor, its cells' bit weights (128 products an entry read
@@ -520,8 +532,9 @@ top bit first.
 and column point, so claims sharing both share one table, and a level's
 published claims all sit at the lincheck's point. The clear batch's
 messages are linear in each claim's weight, so clear claims sharing a
-table share one weight. Committed claims keep their own scalars but share
-one zeroizer table per distinct point. None of this changes a message.
+table share one weight. Committed claims keep their own messages but share
+one zeroizer table per distinct point, and claims on one table at one
+point share one computed scalar. None of this changes a message.
 
 **One sparse matrix.** An explicit sparse matrix is a
 `matrix::WeightedRows`: row starts, each entry's column as a slot of the
@@ -582,9 +595,12 @@ rounds sends one scalar a round and moves its running value by
 `rider_step`. Its body holds the table one of these ways:
 
 - **dense**: a `StrippedStream`;
-- **sparse**: a `FoldTable::Sparse` beside a split zeroizer, from
-  `FoldMatrixProver::rider_col_fixed` moved into the host's order and
-  sorted (`Rider::sparse`), its scalars by `sparse_scalars`. A table
+- **sparse**: the nonzeros of `FoldMatrixProver::rider_col_fixed`, moved
+  into the host's order and sorted (`Rider::sparse`), held weighted by the
+  rider's point (`Weighted`, [weighted-riders.md](weighted-riders.md)
+  §3): a round's scalar is sums over the entries and five products, a
+  fold one product by a constant an entry with a high half
+  (`merge_halves`). A table
   already in the host's order skips both (`Rider::sparse_presorted`): the
   SC consumer's claims on `R` come so from one pass over `R` for all of
   them (`ViewsBits::rows_in_host_order`), each entry read against a
@@ -596,7 +612,8 @@ rounds sends one scalar a round and moves its running value by
   as a `PowerTable` (`rider_row_fixed`, a views matrix's from one pass over
   its entries into its read columns' slots, which are in column order, so
   no sort), in whichever frame the host binds the bits (`PowerFrame`). The cells' zeroizer is read once for each
-  cell's run of entries, and the `Φ` rows by `mac_run`.
+  cell's run of entries, and the `Φ` rows by `mac_run`. `PowerLow`'s cell
+  table is held weighted, as a sparse rider's.
 
 All bodies send the same scalars and carry the same running value, so a
 false claim's offset reaches the terminal unchanged.
@@ -711,20 +728,47 @@ past the classification.
 of the bit table with `Materialize`, byte tables of `eq(rs)` over the
 folded axis. Only the own groups are computed: a constant group's block is
 its template's bits. A materialized block is `LIVE_CELLS = 1,600` cells
-(rows `y < 5`, five lane words, 64 bits). The χ views read it at the
-per-word offsets `VIEW1_OFF`, `VIEW2_OFF`, which wrap inside the block, so
-`w^{(1)}`, `w^{(2)}` are never built.
+(rows `y < 5`, five lane words, 64 bits). Its 320 **cycles** are the
+rows of χ: cycle `(y, z)` is the five cells `320y + 64x + z`, `x < 5`,
+whose views wrap inside the cycle, so `w^{(1)}`, `w^{(2)}` are never
+built.
+
+**Cycle coordinates.** On one cycle, with `a_x` its cells, the summand is
+
+$$ F(a) = \sum_x P_x \bigl(a_x + a_{x+2} + a_{x+1} a_{x+2}\bigr), $$
+
+a quadratic form on five variables with edge weights `α_i = P_{i−1}` on
+`a_i a_{i+1}`, plus a linear part. `tail::Cycles` (built once a layer from
+`P`) scales `b_i = β_i a_i` with `β_i β_{i+1} = α_i` around the cycle
+(`β_0² = α_0 α_2 α_4 / (α_1 α_3)`, one square root and a batch inversion
+of the weights), which puts every edge weight at one, and then
+
+$$ F = \hat u \hat v + \hat r \hat s + t^2 + \mu t + \omega,\qquad
+u = b_1 + b_4,\ v = b_0 + b_2,\ r = b_2 + b_3,\ s = b_2 + b_4,\ t = b_2, $$
+
+where the hats add the constants that absorb the linear part's
+coefficients on `u, v, r, s`, and `μ`, `ω` are what remains. `encode`
+rewrites a block in place, `(û, v̂, r̂, ŝ, t)` in the cells of
+`(a_0, …, a_4)`: one product a cell. Every fold of the tail is an affine
+combination (weights summing to one), so it acts on the coordinates as on
+the cells, and `decode` undoes the coordinates on the one block left at
+the end. A cycle with a zero weight has no unit scaling (its form is a
+path or less): it keeps its cells, and its terms are the cells' own. The
+first layer of a chain has them, its `P` zero on every cell no claim
+reads.
 
 **The lookahead tail.** The remaining instance rounds run two to a pass
 over **quads** of blocks `(b, b + q, b + 2q, b + 3q)`, the corners of the
-pass's two variables. `chi_grid_quads` fuses the product grid over
-`{0, 1, ∞}²` and the linear corner sums into one pass. The weight
-`eq_suf ⊗ P` is never materialized. Every sum is linear in the weight, so
-a quad runs at weight `P` and its thirteen sums (nine grid cells, four
-corners) are scaled by its eq weight once, accumulated unreduced across
-the quads and reduced at the end. On NEON it runs against the portable
-`chi_grid_quads_scalar`. Four further
-savings:
+pass's two variables. `cycle_grid` evaluates the summand over
+`{0, 1, ∞}²` on encoded blocks: a cell's five coordinates at the nine grid
+points are sums of the four corners', and a cycle costs two products a
+point (`ûv̂`, `r̂ŝ`). The `t` coordinates are summed over the cycles and the
+sum squared once a point (squaring is additive here). The corners add
+`μt` (one product a corner) and `ω`; the `∞` points take the top
+coefficient, where the shifts cancel and the linear terms vanish. That is
+nineteen products a cycle where the cells cost fifteen a cell. The weight
+`eq_suf ⊗ P` is never materialized: a quad runs at weight `P` and its
+nine sums are scaled by its eq weight once. Four further savings:
 
 - **The `(1, 1)` cell** is recovered from `σ` when both coordinates of `τ`
   are nonzero (`skip11`), which saves its products.
@@ -733,7 +777,8 @@ savings:
 - **A constant quad** (four constant blocks of one template) is read as
   the template's terms times its eq mass (`template_terms`) and folds to
   the template without touching a cell (`fold_quads`).
-- **An odd trailing round** runs on the last two blocks side by side.
+- **An odd trailing round** runs on the last two blocks side by side
+  (`Cycles::line`, the same sums over `{0, 1, ∞}`).
 
 **Dense rounds.** The surviving block is expanded to the 4,096-cell layout
 (`expand_packed_block`) and its `x = 5, 6` ghosts filled (`fill_ghosts`),

@@ -327,7 +327,7 @@ impl WeightedRows {
         for (r, w) in rows {
             let at = self.span(r);
             for (&s, &c) in self.read.of_entry[at.clone()].iter().zip_eq(&self.coefs.of_entry[at]) {
-                acc[s as usize] += self.coefs.table[c as usize] * w;
+                acc[s as usize] += if c == 0 { w } else { self.coefs.table[c as usize] * w };
             }
         }
         let mut out = Vec::with_capacity(acc.iter().filter(|x| !x.is_zero()).count());
