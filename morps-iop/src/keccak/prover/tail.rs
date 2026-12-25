@@ -48,6 +48,8 @@ pub(crate) struct Quad<'a> {
 pub(crate) struct Cycles {
     /// A cycle's weights `P_x` when one is zero, else `None`.
     raw: Vec<Option<[F128; 5]>>,
+    /// True when every cycle has all five weights nonzero.
+    all_scaled: bool,
     beta: Vec<[F128; 5]>,
     beta_inv: Vec<[F128; 5]>,
     shift: Vec<[F128; 4]>,
@@ -111,7 +113,8 @@ impl Cycles {
             beta.push(b);
             beta_inv.push(bi);
         }
-        Self { raw, beta, beta_inv, shift, mu, omega }
+        let all_scaled = raw.iter().all(Option::is_none);
+        Self { raw, all_scaled, beta, beta_inv, shift, mu, omega }
     }
 
     /// Cycle `c`'s product terms at one point `v` of its five slots: into
@@ -137,17 +140,46 @@ impl Cycles {
         }
     }
 
+    /// Cycle `c`'s cells at lane `z` of row `y` into the coordinates, in place.
+    #[inline(always)]
+    fn encode_cycle(&self, row: &mut [F128], c: usize, z: usize) {
+        let (be, sh) = (&self.beta[c], &self.shift[c]);
+        let b0 = be[0] * row[z];
+        let b1 = be[1] * row[64 + z];
+        let t = be[2] * row[128 + z];
+        let b3 = be[3] * row[192 + z];
+        let b4 = be[4] * row[256 + z];
+        row[z] = b1 + b4 + sh[0];
+        row[64 + z] = b0 + t + sh[1];
+        row[128 + z] = b3 + t + sh[2];
+        row[192 + z] = t + b4 + sh[3];
+        row[256 + z] = t;
+    }
+
+    /// Row `y`'s cells (`row[x * 64 + z]`) into the coordinates, in place.
+    #[inline]
+    fn encode_row(&self, row: &mut [F128], y: usize) {
+        debug_assert_eq!(row.len(), 320);
+        let base = y * 64;
+        if self.all_scaled {
+            for z in 0..64 {
+                self.encode_cycle(row, base + z, z);
+            }
+        } else {
+            for z in 0..64 {
+                let c = base + z;
+                if self.raw[c].is_none() {
+                    self.encode_cycle(row, c, z);
+                }
+            }
+        }
+    }
+
     /// A block's cells into the coordinates, in place.
     pub(crate) fn encode(&self, block: &mut [F128]) {
         debug_assert_eq!(block.len(), LIVE_CELLS);
-        for c in (0..CYCLES).filter(|&c| self.raw[c].is_none()) {
-            let (be, sh) = (&self.beta[c], &self.shift[c]);
-            let b: [F128; 5] = std::array::from_fn(|x| be[x] * block[cell_of(c, x)]);
-            let t = b[2];
-            let coords = [b[1] + b[4] + sh[0], b[0] + t + sh[1], b[3] + t + sh[2], t + b[4] + sh[3], t];
-            for (x, v) in coords.into_iter().enumerate() {
-                block[cell_of(c, x)] = v;
-            }
+        for y in 0..5 {
+            self.encode_row(&mut block[y * 320..(y + 1) * 320], y);
         }
     }
 
@@ -189,6 +221,81 @@ impl Cycles {
     }
 }
 
+/// Expand four corner values `(00, 01, 10, 11)` into the `{0, 1, inf}^2` grid.
+#[inline(always)]
+fn grid_from_corners(a: [F128; 4]) -> [[F128; 3]; 3] {
+    let r0 = [a[0], a[1], a[0] + a[1]];
+    let r1 = [a[2], a[3], a[2] + a[3]];
+    let r2 = [r0[0] + r1[0], r0[1] + r1[1], r0[2] + r1[2]];
+    [r0, r1, r2]
+}
+
+/// Accumulate `a * b` over one 64-lane coordinate pair into `q`.
+#[inline(always)]
+fn accum_lane_pair<const SKIP11: bool>(a: [&[F128]; 4], b: [&[F128]; 4], q: &mut [[Acc256; 3]; 3]) {
+    for z in 0..64 {
+        let ga = grid_from_corners([a[0][z], a[1][z], a[2][z], a[3][z]]);
+        let gb = grid_from_corners([b[0][z], b[1][z], b[2][z], b[3][z]]);
+        for gx in 0..3 {
+            for gy in 0..3 {
+                if SKIP11 && gx == 1 && gy == 1 {
+                    continue;
+                }
+                q[gx][gy].mac(ga[gx][gy], gb[gx][gy]);
+            }
+        }
+    }
+}
+
+/// Branch-free [`cycle_grid`] for layers where every cycle is scaled.
+fn cycle_grid_scaled<const SKIP11: bool>(quads: &[Quad<'_>], cy: &Cycles, ys: core::ops::Range<usize>) -> [[F128; 3]; 3] {
+    let corners = if SKIP11 { 3 } else { 4 };
+    let omega = cy.omega[ys.clone()].iter().fold(F128::ZERO, |s, &o| s + o);
+    let mut grid = [[F128::ZERO; 3]; 3];
+    for quad in quads {
+        let (mut q, mut t_sum, mut lin) = ([[Acc256::zero(); 3]; 3], [F128::ZERO; 4], [Acc256::zero(); 4]);
+        let m = quad.m;
+        for y in ys.clone() {
+            let row = y * 320;
+            // Slice lanes once per row so bounds checks hoist out of the 64-lane loops;
+            // process (u, v), (r, s), and t separately to keep live registers small.
+            let u = m.map(|b| &b[row..row + 64]);
+            let v = m.map(|b| &b[row + 64..row + 128]);
+            accum_lane_pair::<SKIP11>(u, v, &mut q);
+            let r = m.map(|b| &b[row + 128..row + 192]);
+            let s = m.map(|b| &b[row + 192..row + 256]);
+            accum_lane_pair::<SKIP11>(r, s, &mut q);
+            let t = m.map(|b| &b[row + 256..row + 320]);
+            let mu = &cy.mu[y * 64..(y + 1) * 64];
+            for (z, &mu_c) in mu.iter().enumerate() {
+                for (k, acc) in t_sum.iter_mut().enumerate() {
+                    *acc += t[k][z];
+                }
+                for (k, l) in lin.iter_mut().enumerate().take(corners) {
+                    l.mac(mu_c, t[k][z]);
+                }
+            }
+        }
+        // XOR linearity lets us expand the 4 corner sums of t once after summing over y and z.
+        let ts = grid_from_corners(t_sum);
+        let e = quad.e;
+        for gx in 0..3 {
+            for gy in 0..3 {
+                if SKIP11 && gx == 1 && gy == 1 {
+                    continue;
+                }
+                let mut v = q[gx][gy].reduce() + ts[gx][gy].square();
+                let k = 2 * gx + gy;
+                if gx < 2 && gy < 2 && k < corners {
+                    v += lin[k].reduce() + omega;
+                }
+                grid[gx][gy] += e * v;
+            }
+        }
+    }
+    grid
+}
+
 /// The lookahead pass over quads of blocks in cycle coordinates
 /// ([`Cycles`]), over the packed rows `ys` (of `0..5`): each quad's nine
 /// `{0,1,inf}^2` cells of `sum_c (ûv̂ + r̂ŝ + t² + μt + ω)` at its corners and
@@ -196,6 +303,9 @@ impl Cycles {
 /// `skip11`, scaled by the quad's eq weight. Two products a cycle a cell,
 /// `t²` summed then squared, `μt` at the corners.
 pub(crate) fn cycle_grid(quads: &[Quad<'_>], cy: &Cycles, skip11: bool, ys: core::ops::Range<usize>) -> [[F128; 3]; 3] {
+    if cy.all_scaled {
+        return if skip11 { cycle_grid_scaled::<true>(quads, cy, ys) } else { cycle_grid_scaled::<false>(quads, cy, ys) };
+    }
     let corners = if skip11 { 3 } else { 4 };
     let omega = cy.omega[ys.clone()].iter().fold(F128::ZERO, |s, &o| s + o);
     let mut grid = [[F128::ZERO; 3]; 3];
@@ -448,7 +558,7 @@ pub(crate) fn fold_instances(bits: &[u64], nu: usize, rs: &[F128]) -> Vec<F128> 
                 if bits[(run << lo) * PACKED_BLOCK_WORDS..((run + 1) << lo) * PACKED_BLOCK_WORDS].iter().all(|&w| w == 0) {
                     continue;
                 }
-                m.block(bits, |l| (run << lo) | l, &mut sc, &mut chunk);
+                m.block(bits, |l| (run << lo) | l, &mut sc, &mut chunk, None);
                 let e = eq_hi[run];
                 for (a, x) in acc.iter_mut().zip_eq(&chunk) {
                     // Safety: initialised at allocation, and every cell
@@ -510,8 +620,16 @@ impl Materialize {
     }
 
     /// The suffix group whose row `hp` is block `row(hp)` folded into
-    /// `chunk` (one packed block, every cell written).
-    fn block(&self, bits: &[u64], row: impl Fn(usize) -> usize, (cols, st8): &mut MaterializeScratch, chunk: &mut [MaybeUninit<F128>]) {
+    /// `chunk` (one packed block, every cell written), optionally encoded
+    /// into cycle coordinates row-by-row while each 5 KiB row is hot in L1.
+    fn block(
+        &self,
+        bits: &[u64],
+        row: impl Fn(usize) -> usize,
+        (cols, st8): &mut MaterializeScratch,
+        chunk: &mut [MaybeUninit<F128>],
+        cycles: Option<&Cycles>,
+    ) {
         use morps_core::mle::transpose64;
         let (hpre, col_words, nb, luts) = (self.hpre, self.col_words, self.nb, &self.luts);
         for y in 0..5usize {
@@ -543,16 +661,25 @@ impl Materialize {
                         for (cw, col) in cols.iter().enumerate().take(col_words) {
                             let column = col[z];
                             let base = cw * 8;
-                            for byte in 0..8usize.min(nb - base) {
-                                let idx = ((column >> (byte * 8)) & 0xff) as usize;
-                                if idx != 0 {
-                                    acc += luts[base + byte][idx];
+                            if base + 8 <= nb {
+                                acc += reduce_word(column, luts, base);
+                            } else {
+                                for byte in 0..nb - base {
+                                    let idx = ((column >> (byte * 8)) & 0xff) as usize;
+                                    if idx != 0 {
+                                        acc += luts[base + byte][idx];
+                                    }
                                 }
                             }
                         }
                         chunk[dst + z].write(acc);
                     }
                 }
+            }
+            if let Some(cy) = cycles {
+                // SAFETY: the five lane loops above wrote every element of `chunk[row..row + 320]`.
+                let row_init = unsafe { std::slice::from_raw_parts_mut(chunk[row..row + 320].as_mut_ptr().cast::<F128>(), 320) };
+                cy.encode_row(row_init, y);
             }
         }
     }
@@ -818,7 +945,10 @@ impl ChiTable {
     /// Fold the first `ell` instance variables out of `bits` at `rs`
     /// ([`Materialize`]), computing only `groups`' own groups: a
     /// constant group's block is its state's bits, one template a state.
-    pub(crate) fn materialize(&mut self, bits: &[u64], nu: usize, ell: usize, rs: &[F128], groups: &Groups) {
+    /// When `cycles` is `Some`, each row is encoded into cycle coordinates
+    /// ([`Cycles::encode`]) as soon as it is materialized, and templates
+    /// are encoded in place.
+    pub(crate) fn materialize(&mut self, bits: &[u64], nu: usize, ell: usize, rs: &[F128], groups: &Groups, cycles: Option<&Cycles>) {
         let m = Materialize::new(nu, ell, rs);
         self.slots.clear();
         self.slots.extend_from_slice(&groups.slots);
@@ -826,28 +956,22 @@ impl ChiTable {
         for t in &groups.templates {
             self.consts.extend(template_cells(t));
         }
+        if let Some(cy) = cycles {
+            self.consts.chunks_mut(LIVE_CELLS).for_each(|b| cy.encode(b));
+        }
         let total = groups.own.len() * LIVE_CELLS;
         self.own.clear();
         self.own.reserve(total);
-        // About 5.5 µs an own group of 64 blocks.
-        let per = par_chunk(groups.own.len(), 5_500);
+        // About 5.5 µs an own group of 64 blocks, 13.5 µs with cycle encoding.
+        let item_ns = if cycles.is_some() { 13_500 } else { 5_500 };
+        let per = par_chunk(groups.own.len(), item_ns);
         self.own.spare_capacity_mut()[..total]
             .par_chunks_mut(LIVE_CELLS)
             .zip_eq(&groups.own)
             .with_min_len(per)
-            .for_each_init(|| m.scratch(), |sc, (chunk, &o)| m.block(bits, |hp| groups.row(o, hp), sc, chunk));
+            .for_each_init(|| m.scratch(), |sc, (chunk, &o)| m.block(bits, |hp| groups.row(o, hp), sc, chunk, cycles));
         // Safety: every element of own[..total] was written above.
         unsafe { self.own.set_len(total) };
-    }
-
-    /// Every own and template block into the layer's cycle coordinates
-    /// ([`Cycles::encode`]); the folds that follow are affine, so they act
-    /// on the coordinates as on the cells.
-    pub(crate) fn encode(&mut self, cy: &Cycles) {
-        // About 8 µs a block off a carry-less multiply.
-        let per = par_chunk(self.own.len() / LIVE_CELLS, 8_000);
-        self.own.par_chunks_mut(LIVE_CELLS).with_min_len(per).for_each(|b| cy.encode(b));
-        self.consts.chunks_mut(LIVE_CELLS).for_each(|b| cy.encode(b));
     }
 
     /// Each template's lookahead term: the summand of a quad of four copies
@@ -878,14 +1002,21 @@ impl ChiTable {
             }
         }
         let zero = || [[F128::ZERO; 3]; 3];
-        // The last passes hold few quads; each quad's five packed rows then
-        // run as tasks of their own, rather than leave the pool idle.
-        let mut grid = if quads.len() < 2 * rayon::current_num_threads() {
-            (0..5 * quads.len()).into_par_iter().map(|t| cycle_grid(&quads[t / 5..t / 5 + 1], cy, skip11, t % 5..t % 5 + 1)).reduce(zero, add_grid)
+        // About 10 µs a quad (2 µs a packed row). Split quads into rows only
+        // when tasks actually split a quad across threads, avoiding redundant
+        // per-quad reductions and squares otherwise.
+        let per_quad = par_chunk(quads.len(), 10_000);
+        let per_row = par_chunk(5usize.saturating_mul(quads.len()), 2_000);
+        let mut grid = if !morps_field::par::worth(quads.len().saturating_mul(10_000)) {
+            cycle_grid(&quads, cy, skip11, 0..5)
+        } else if quads.len() < 2 * rayon::current_num_threads() && per_row < 5 {
+            (0..5usize.saturating_mul(quads.len()))
+                .into_par_iter()
+                .with_min_len(per_row)
+                .map(|t| cycle_grid(&quads[t / 5..t / 5 + 1], cy, skip11, t % 5..t % 5 + 1))
+                .reduce(zero, add_grid)
         } else {
-            // About 16 µs a quad (the deployed proof's χ tail).
-            let per = par_chunk(quads.len(), 16_000);
-            quads.par_chunks(per.max(1)).map(|c| cycle_grid(c, cy, skip11, 0..5)).reduce(zero, add_grid)
+            quads.par_chunks(per_quad.max(1)).map(|c| cycle_grid(c, cy, skip11, 0..5)).reduce(zero, add_grid)
         };
         for (m, &g) in mass.iter().zip_eq(terms) {
             if *m == F128::ZERO {

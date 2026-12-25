@@ -12,13 +12,14 @@ use morps_field::ZipEq;
 /// round constants' masks and its rows of the next table.
 type Share<'a> = (&'a mut [crate::keccak::State], &'a [u64], &'a mut [u64]);
 
-/// L1-blocked trit phase. For each suffix block b, for each y-row and
-/// word group: stage the group's words across all 2^ell h_pre values,
-/// walk the trit tree in L1 (fixed per-level scratch, no allocation), and
-/// XOR the leaf LUT reductions into vacc[t]; one deferred-MAC pass per
-/// block folds in eq_suf[b]. Returns `T` over 3^ell: a binary leaf holds
-/// the whole bracket `w + w2 + w1 w2`, a leaf with an ∞ digit the product
-/// alone, since the linear part has no quadratic coefficient.
+/// L1-blocked trit phase. For each suffix block b and each y-row: stage the
+/// group's words across all 2^ell h_pre values, walk the trit tree in L1
+/// (fixed per-level scratch), collect active non-pad/non-zero leaves into
+/// per-worker buffers ([`LeafBuf`]), and reduce them word-by-word against
+/// eight 4 KiB byte tables at a time so each reduction pass stays L1D-resident.
+/// One deferred-MAC pass per block folds in eq_suf[b]. Returns `T` over 3^ell:
+/// a binary leaf holds the whole bracket `w + w2 + w1 w2`, a leaf with an ∞
+/// digit the product alone, since the linear part has no quadratic coefficient.
 ///
 /// Constant groups ([`Groups`]) are not walked: the phase sums the eq mass
 /// of each template's groups and adds mass × the template's reduction
@@ -26,9 +27,11 @@ type Share<'a> = (&'a mut [crate::keccak::State], &'a [u64], &'a mut [u64]);
 ///
 /// Parallel over the own groups, cut into four runs a thread: each run
 /// walks its groups on its own tables of `accs` ([`TritAcc`]), which the
-/// layers share, so the phase allocates nothing after a chain's first
-/// layer. The runs' tables merge by field addition, so the result is
-/// independent of the thread schedule.
+/// layers reuse, while each active worker thread holds a temporary
+/// [`LeafBuf`] for the duration of `trit_phase` and drops it on return so
+/// it does not persist into `materialize` and `tail_rounds`. The runs'
+/// tables merge by field addition, so the result is independent of the
+/// thread schedule.
 ///
 /// With a `step` (a stepped chain's, [`InverseStep`]), each own group's
 /// task also takes that group's states one inverse round back into the
@@ -76,34 +79,48 @@ pub(crate) fn trit_phase(bits: &[u64], eq_suf: &[F128], pl: &ByteTables, groups:
     // its later runs, and one set of tables a run.
     let per = groups.own.len().div_ceil(4 * rayon::current_num_threads()).max(1);
     accs.resize_with(groups.own.len().div_ceil(per), TritAcc::default);
-    groups.own.par_chunks(per).zip_eq(shares.par_chunks_mut(per)).zip_eq(accs.par_iter_mut()).for_each(|((own, shares), s)| {
-        s.shape(ell);
-        for (&o, share) in own.iter().zip_eq(shares) {
-            if let (Some((states, masks, next)), Some(it)) = (share.take(), it) {
-                InverseStep::group(rc, it, states, masks, next);
-            }
-            for v in s.vacc.iter_mut() {
-                *v = F128::ZERO;
-            }
-            for (y, pad) in pads.iter().enumerate() {
-                // Stage the row at its real width 5 -- the chi shifts
-                // wrap mod 5 INSIDE the leaf's index pattern, so no
-                // ghost duplicates are staged and every interior XOR
-                // of the walk combines 5 words instead of 7.
-                const W: usize = 5;
-                for hp in 0..hpre {
-                    let src = groups.row(o, hp) * PACKED_BLOCK_WORDS + y * 5;
-                    s.st[hp * W..hp * W + W].copy_from_slice(&bits[src..src + 5]);
+    groups.own.par_chunks(per).zip_eq(shares.par_chunks_mut(per)).zip_eq(accs.par_iter_mut()).for_each_init(
+        || LeafBuf::new(n3),
+        |buf, ((own, shares), s)| {
+            s.shape(ell);
+            for (&o, share) in own.iter().zip_eq(shares) {
+                if let (Some((states, masks, next)), Some(it)) = (share.take(), it) {
+                    InverseStep::group(rc, it, states, masks, next);
                 }
-                // ... and walk it once, all 5 outputs (the 160 KB LUT
-                // set spills L1 but lookups pipeline out of L2).
-                let mut ctx = WalkCtx { lut_base: y * 5 * 8, luts: pl.tables(), vacc: &mut s.vacc, pad };
-                walk_group(&mut ctx, &s.st[..hpre * W], ell, 0, true, &mut s.scratch);
+                for v in s.vacc.iter_mut() {
+                    *v = F128::ZERO;
+                }
+                for (y, pad) in pads.iter().enumerate() {
+                    // Stage the row at its real width 5 -- the chi shifts
+                    // wrap mod 5 INSIDE the leaf's index pattern, so no
+                    // ghost duplicates are staged and every interior XOR
+                    // of the walk combines 5 words instead of 7.
+                    const W: usize = 5;
+                    for hp in 0..hpre {
+                        let src = groups.row(o, hp) * PACKED_BLOCK_WORDS + y * 5;
+                        s.st[hp * W..hp * W + W].copy_from_slice(&bits[src..src + 5]);
+                    }
+                    // Collect active non-pad/non-zero leaves, then reduce
+                    // word-by-word so only 8 × 4 KiB = 32 KiB of LUTs stay
+                    // hot in L1D per pass (docs/sumcheck-kernels.md §7.1).
+                    let mut ctx = WalkCtx { pad, vacc: &mut s.vacc, leaf_t: &mut buf.t, leaf_w: &mut buf.w, stride: n3, count: 0 };
+                    walk_group(&mut ctx, &s.st[..hpre * W], ell, 0, true, &mut s.scratch);
+                    let nleaves = ctx.count;
+                    let lt = &buf.t[..nleaves];
+                    let luts = pl.tables();
+                    for k in 0..W {
+                        let word_luts = &luts[y * 40 + k * 8..y * 40 + k * 8 + 8];
+                        let ws = &buf.w[k * n3..k * n3 + nleaves];
+                        for (&t, &w) in lt.iter().zip_eq(ws) {
+                            s.vacc[t as usize] += reduce_word(w, word_luts, 0);
+                        }
+                    }
+                }
+                let e = eq_suf[o.suffix];
+                morps_field::kernels::axpy(&mut s.acc3, e, &s.vacc);
             }
-            let e = eq_suf[o.suffix];
-            morps_field::kernels::axpy(&mut s.acc3, e, &s.vacc);
-        }
-    });
+        },
+    );
     let mut acc3 = vec![F128::ZERO; n3];
     for s in accs.iter() {
         for (a, b) in acc3.iter_mut().zip_eq(&s.acc3) {
@@ -167,6 +184,19 @@ impl TritAcc {
     }
 }
 
+/// Per-worker SoA scratch holding one `y`-row's active non-pad/non-zero leaves
+/// between the tree walk and word-split LUT reduction; freed when `trit_phase` returns.
+struct LeafBuf {
+    t: Vec<u32>,
+    w: Vec<u64>,
+}
+
+impl LeafBuf {
+    fn new(n3: usize) -> Self {
+        Self { t: vec![0; n3], w: vec![0; 5 * n3] }
+    }
+}
+
 /// Chunk size for `nitems` items of `item_ns` single-thread nanoseconds
 /// each: [`morps_field::par::min_len`], so a region under a task's work runs
 /// as one chunk on the calling thread.
@@ -177,10 +207,12 @@ pub(crate) fn par_chunk(nitems: usize, item_ns: usize) -> usize {
 /// Group-walk context: everything invariant across the recursion, so the
 /// recursive frame stays small.
 struct WalkCtx<'a> {
-    lut_base: usize,
-    luts: &'a [[F128; 256]],
     vacc: &'a mut [F128],
     pad: &'a PadLeaf,
+    leaf_t: &'a mut [u32],
+    leaf_w: &'a mut [u64],
+    stride: usize,
+    count: usize,
 }
 
 /// A y-row's pad state and its binary leaf's reduction ([`trit_phase`]).
@@ -217,7 +249,12 @@ fn leaf(ctx: &mut WalkCtx, s: &[u64], t: usize, binary: bool) {
         return;
     }
     let row = if binary { chi_row(s) } else { prod_row(s) };
-    ctx.vacc[t] += reduce_row5(&row, ctx.luts, ctx.lut_base);
+    let idx = ctx.count;
+    ctx.leaf_t[idx] = t as u32;
+    for (k, &w) in row.iter().enumerate() {
+        ctx.leaf_w[k * ctx.stride + idx] = w;
+    }
+    ctx.count = idx + 1;
 }
 
 /// Recursive tree walk over one staged group strip; the last two levels

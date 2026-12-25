@@ -691,9 +691,11 @@ linear part has no quadratic coefficient, so its value at `∞` is zero.
 of the 25 lane words (`Lane::word`, lane `x + 5y` at word `8y + x`) and
 each byte, the subset sums of `P` over that byte's eight cells (§4.1). The
 set lives in the `ChiTable` a chain reuses, and `ByteTables::fill`
-rewrites it in place for each layer's `P`. A leaf's row of five words
-reduces by forty lookups (`reduce_row5`), the EOR3 tree on aarch64 with
-SHA3 and the `v128` fold on wasm. A group's rows are staged at their real width of five words a
+rewrites it in place for each layer's `P`. For each `y`-row, active
+non-pad, non-zero leaves are collected into per-worker buffers and
+reduced word-by-word (`reduce_word`, keeping eight 4 KiB byte tables hot
+in L1D per pass; `reduce_row5` reduces pad and template rows), using the
+EOR3 tree on aarch64 with SHA3 and the `v128` fold on wasm. A group's rows are staged at their real width of five words a
 `y`-row. The χ shifts wrap mod 5 inside the leaf's index pattern, so no
 ghost duplicates are staged.
 
@@ -747,8 +749,10 @@ $$ F = \hat u \hat v + \hat r \hat s + t^2 + \mu t + \omega,\qquad
 u = b_1 + b_4,\ v = b_0 + b_2,\ r = b_2 + b_3,\ s = b_2 + b_4,\ t = b_2, $$
 
 where the hats add the constants that absorb the linear part's
-coefficients on `u, v, r, s`, and `μ`, `ω` are what remains. `encode`
-rewrites a block in place, `(û, v̂, r̂, ŝ, t)` in the cells of
+coefficients on `u, v, r, s`, and `μ`, `ω` are what remains.
+`ChiTable::materialize` fuses row-by-row coordinate encoding
+(`Cycles::encode_row`) as each row is materialized, while `Cycles::encode`
+transforms templates and standalone blocks in place, `(û, v̂, r̂, ŝ, t)` in the cells of
 `(a_0, …, a_4)`: one product a cell. Every fold of the tail is an affine
 combination (weights summing to one), so it acts on the coordinates as on
 the cells, and `decode` undoes the coordinates on the one block left at
