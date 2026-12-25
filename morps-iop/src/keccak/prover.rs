@@ -186,13 +186,11 @@ pub(crate) fn layer_body_grouped<K: Sink>(ch: &mut K, buf: &mut ChiTable, groupe
     // Output blocks keep rows y < 5 at the 8-lane row stride, so ghosts
     // and the +64/+128 views survive.
     let table = buf;
-    table.materialize(bits, nu, ell, rs_h.as_bound(), groups);
     let m = nu - ell;
-    // The tail runs in cycle coordinates (docs/sumcheck-kernels.md §7.2).
+    // The tail runs in cycle coordinates (docs/sumcheck-kernels.md §7.2);
+    // fusing the coordinate transform into materialize keeps each row in L1.
     let cycles = (m > 0).then(|| Cycles::new(&pack_p(p)));
-    if let Some(cy) = &cycles {
-        table.encode(cy);
-    }
+    table.materialize(bits, nu, ell, rs_h.as_bound(), groups, cycles.as_ref());
 
     // ---- remaining instance rounds: Gruen lookahead, 2 per pass, then
     // an odd trailing round, through the sink's walker. A pass's first
@@ -446,7 +444,7 @@ mod collapse {
         if want_constant && ell < nu {
             let rs: Vec<F128> = (0..ell as u128).map(|i| F128::from_u128(i + 3)).collect();
             let mut t = ChiTable::default();
-            t.materialize(&bits, nu, ell, &rs, &groups);
+            t.materialize(&bits, nu, ell, &rs, &groups, None);
             assert!(t.resident_cells() < t.blocks() * LIVE_CELLS, "{name}: constant blocks stored once");
         }
     }
