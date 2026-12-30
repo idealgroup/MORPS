@@ -3,7 +3,8 @@
 //! (`i64x2.extmul_{low,high}_i32x4_u`), since wasm has no carry-less
 //! multiply. The parent module selects this file on `wasm32` with
 //! `simd128`. Constant-time, as the software product is, and 72 vector
-//! multiplies where that is 144 scalar ones.
+//! multiplies where the portable 32-bit fallback takes 144 scalar ones
+//! (96 on AArch64 with hardware bit-reverse).
 
 use super::{F128, F256Unreduced};
 use core::arch::wasm32::*;
